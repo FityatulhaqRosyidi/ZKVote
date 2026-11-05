@@ -1,0 +1,13 @@
+{
+  "dependencies": {
+    "@semaphore-protocol/core": "^4.14.3",
+    "ethers": "^6.17.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "scripts": {
+    "test:crypto": "tsx tests/crypto/e2e.ts"
+  }
+}
