@@ -1,0 +1,20 @@
+{
+  "validators": [
+    {
+      "name": "validator1",
+      "address": "0x61d9be59517cd97140f76ce19aa9e4303dc4480b"
+    },
+    {
+      "name": "validator2",
+      "address": "0x6ae682ce3bfbf1a5ac703cfdd24cd9b76c3a5ce5"
+    },
+    {
+      "name": "validator3",
+      "address": "0x984f15c399c26262568236bb697161076ba8e664"
+    },
+    {
+      "name": "validator4",
+      "address": "0xae3e8b9baaf595d0bb6a4dcdebebc7c92f093267"
+    }
+  ]
+}
