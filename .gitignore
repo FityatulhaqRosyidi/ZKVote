@@ -3,3 +3,6 @@ node_modules/
 .env.*
 backend/secrets/
 *.log
+blockchain/besu/keys/
+blockchain/besu/data/
+blockchain/besu/generated/keys/
