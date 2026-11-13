@@ -79,12 +79,9 @@
       "^.+\\.(t|j)s$": "ts-jest"
     },
     "moduleNameMapper": {
-      "^@zkvote/crypto/(.*)$": "<rootDir>/../../packages/crypto/$1"
+      "^@zkvote/crypto/(.*)$": "<rootDir>/../../packages/crypto/$1",
+      "^ethers$": "<rootDir>/../node_modules/ethers"
     },
-    "moduleDirectories": [
-      "node_modules",
-      "<rootDir>/../node_modules"
-    ],
     "collectCoverageFrom": [
       "**/*.(t|j)s"
     ],

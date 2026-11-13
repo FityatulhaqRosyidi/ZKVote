@@ -2,8 +2,10 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { PrismaModule } from './prisma/prisma.module';
+import { BlockchainModule } from './blockchain/blockchain.module';
 import { AuthModule } from './auth/auth.module';
 import { RegistryModule } from './registry/registry.module';
+import { ElectionModule } from './election/election.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 
@@ -20,8 +22,10 @@ import { AppService } from './app.service';
       },
     ]),
     PrismaModule,
+    BlockchainModule,
     AuthModule,
     RegistryModule,
+    ElectionModule,
   ],
   controllers: [AppController],
   providers: [AppService],
