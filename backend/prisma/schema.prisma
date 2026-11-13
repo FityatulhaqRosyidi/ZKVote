@@ -1,0 +1,148 @@
+// backend/prisma/schema.prisma
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum RegistrationStatus {
+  UNREGISTERED
+  PENDING_APPROVAL // Lolos validasi Registry, menunggu Oracle mendaftarkan ke Semaphore Group
+  REGISTERED       // Sudah masuk ke Semaphore Group on-chain (MemberAdded)
+  REJECTED         // Ditolak karena tidak berhak / duplikat
+}
+
+enum ElectionStatus {
+  DRAFT
+  REGISTRATION
+  VOTING
+  CLOSED
+  FINALIZED
+}
+
+enum RelayerTxStatus {
+  QUEUED
+  SUBMITTED
+  CONFIRMED
+  REVERTED
+}
+
+// 1. Data Pemilih (DPT) untuk verifikasi hak pilih (Voter Registry)
+model Voter {
+  id             String                 @id @default(uuid())
+  externalId     String                 @unique // NIM / NIK dari sistem akademik/eksternal
+  fullName       String
+  department     String?
+  passwordHash   String                 // Kredensial autentikasi pemilih ke portal registrasi
+  isEligible     Boolean                @default(true)
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+  registrations  VoterRegistration[]
+}
+
+// 2. Metadata Pemilihan Off-Chain (sinkron dengan ElectionManager on-chain)
+model ElectionMetadata {
+  electionId         Int                 @id // Sesuai electionId di ElectionManager.sol
+  title              String
+  description        String?
+  status             ElectionStatus      @default(DRAFT)
+  semaphoreGroupId   String              // ID group di Semaphore contract
+  frozenMerkleRoot   String?             // Root yang dibekukan saat fase VOTING dimulai
+  encryptionKeyId    String              // keccak256(n:e) dari publicKeyId()
+  publicKeyJwk       Json                // JWK RSA-OAEP publik untuk enkripsi ballot di client
+  startTime          DateTime
+  endTime            DateTime
+  createdTxHash      String?
+  closedTxHash       String?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  candidates         CandidateMetadata[]
+  registrations      VoterRegistration[]
+  auditBundle        AuditBundle?
+}
+
+// 3. Kandidat Pemilihan
+model CandidateMetadata {
+  id           String           @id @default(uuid())
+  electionId   Int
+  candidateId  String           // ID kandidat sesuai smart contract / ballot plaintext
+  name         String
+  vision       String?
+  metadataUri  String?
+  election     ElectionMetadata @relation(fields: [electionId], references: [electionId], onDelete: Cascade)
+
+  @@unique([electionId, candidateId])
+}
+
+// 4. Registrasi Komitmen Pemilih per Pemilihan
+model VoterRegistration {
+  id                 String             @id @default(uuid())
+  voterId            String
+  electionId         Int
+  identityCommitment String             // Nilai publik Semaphore identityCommitment (uint256 string)
+  status             RegistrationStatus @default(PENDING_APPROVAL)
+  leafIndex          Int?               // Index leaf pada Merkle tree Semaphore Group
+  onChainTxHash      String?            // Tx hash dari addMember oleh Eligibility Oracle
+  registeredAt       DateTime           @default(now())
+  onChainConfirmedAt DateTime?
+  rejectionReason    String?
+
+  voter              Voter              @relation(fields: [voterId], references: [id])
+  election           ElectionMetadata   @relation(fields: [electionId], references: [electionId])
+
+  // Pencegahan registrasi ganda:
+  // 1 pemilih hanya boleh mendaftar 1 kali per election
+  @@unique([voterId, electionId])
+  // 1 identityCommitment tidak boleh dipakai ulang di election yang sama
+  @@unique([electionId, identityCommitment])
+  @@index([electionId, status])
+}
+
+// 5. Snapshot Kelayakan Bertanda Tangan untuk Eligibility Oracle
+model EligibilitySnapshot {
+  id          String   @id @default(uuid())
+  electionId  Int
+  version     Int      // Monotonic version counter per election
+  payloadHash String   // Hash daftar identityCommitment pada snapshot ini
+  signature   String   // Tanda tangan kriptografis (HMAC/ECDSA) oleh Registry API
+  expiresAt   DateTime
+  processed   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  @@unique([electionId, version])
+}
+
+// 6. Log Transaksi Relayer (Tanpa identitas pemilih!)
+model RelayerTransactionLog {
+  id           String          @id @default(uuid())
+  electionId   Int
+  nullifier    String          @unique // Mencegah spam request dengan nullifier yang sama ke relayer
+  ballotHash   String          // ballotMessage(ballot)
+  txHash       String?         @unique
+  status       RelayerTxStatus @default(QUEUED)
+  errorMessage String?
+  createdAt    DateTime        @default(now())
+  confirmedAt  DateTime?
+
+  @@index([electionId, status])
+}
+
+// 7. Paket Audit & Hasil Perhitungan (Tally & Audit Service)
+model AuditBundle {
+  id                String           @id @default(uuid())
+  electionId        Int              @unique
+  auditBundleHash   String           // bytes32 hash yang dipublikasikan ke ResultsRegistry.sol
+  totalBallots      Int
+  validBallots      Int
+  invalidBallots    Int
+  resultsJson       Json             // Record<candidateId, count>
+  exportedBallots   Json             // Daftar encryptedBallot + nullifier + txHash
+  publishedTxHash   String?
+  createdAt         DateTime         @default(now())
+
+  election          ElectionMetadata @relation(fields: [electionId], references: [electionId])
+}
+
