@@ -64,7 +64,7 @@ export class ElectionService {
   }
 
   /**
-   * Menyediakan konfigurasi lengkap pemilihan untuk Frontend dApps (Alur 3: Pembuatan Suara):
+   * Menyediakan konfigurasi lengkap pemilihan untuk pembuatan suara di Frontend dApps:
    * - electionId, daftar kandidat, publicKey (JWK), keyId
    * - frozenMerkleRoot, currentMerkleRoot, groupId, scope
    * - daftar terurut identityCommitment dalam grup Semaphore agar client dapat membentuk Merkle proof di browser.

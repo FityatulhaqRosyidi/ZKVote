@@ -8,7 +8,7 @@ import {
 import { Observable, tap } from 'rxjs';
 
 /**
- * Interceptor pelindung privasi pemilih (Zero-Linkability — Bagian 6.3 BACKEND_PLAN.md).
+ * Interceptor pelindung privasi pemilih (Zero-Linkability).
  * Menghapus header pelacak IP (`x-forwarded-for`, `x-real-ip`) dan kredensial
  * pada endpoint anonim `/api/relayer/vote` serta memastikan tidak ada alamat IP
  * yang dicatat pada log aplikasi.

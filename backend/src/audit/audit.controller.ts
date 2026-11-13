@@ -34,7 +34,7 @@ export class AuditController {
   @Get(':electionId/verify-ballot/:nullifierOrTxHash')
   @ApiOperation({
     summary:
-      'Verifikasi resi suara pemilih berdasarkan nullifier atau txHash (mengatasi PS-02)',
+      'Verifikasi resi suara pemilih berdasarkan nullifier atau txHash',
   })
   async verifyBallotReceipt(
     @Param('electionId', ParseIntPipe) electionId: number,

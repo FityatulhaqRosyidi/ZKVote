@@ -5,7 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { hashPassword } from '../common/utils/password.util';
 import { AuthService } from './auth.service';
 
-describe('AuthService (Fase 2 — Autentikasi DPT & JWT)', () => {
+describe('AuthService (Voter Authentication & JWT)', () => {
   let authService: AuthService;
   const mockPrisma = {
     voter: {

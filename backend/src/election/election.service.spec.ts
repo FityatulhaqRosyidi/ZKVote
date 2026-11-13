@@ -7,7 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { BlockchainService } from '../blockchain/blockchain.service';
 import { ElectionService } from './election.service';
 
-describe('ElectionService (Fase 3 — Blockchain Read API & Sync Konfigurasi)', () => {
+describe('ElectionService (Blockchain Read API & Election Configuration Sync)', () => {
   let electionService: ElectionService;
 
   const mockPrisma = {

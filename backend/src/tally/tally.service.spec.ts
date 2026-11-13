@@ -64,7 +64,7 @@ async function createEncryptedTestBallot(
   };
 }
 
-describe('TallyService & AuditService (Fase 5 — Dekripsi Ballot, ResultsRegistry & Audit API)', () => {
+describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audit Verification)', () => {
   let tallyService: TallyService;
   let auditService: AuditService;
 
@@ -267,7 +267,7 @@ describe('TallyService & AuditService (Fase 5 — Dekripsi Ballot, ResultsRegist
     );
     expect(auditPackage.auditBundle?.results).toEqual({ '1': 2, '2': 1 });
 
-    // Uji AuditService.verifyBallotReceipt berdasarkan nullifier (PS-02)
+    // Uji AuditService.verifyBallotReceipt berdasarkan nullifier
     mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
       electionId: 1,
       auditBundle: savedAuditBundle,

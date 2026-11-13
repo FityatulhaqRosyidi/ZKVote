@@ -36,7 +36,7 @@ export class RegistryController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Mendaftarkan identityCommitment pemilih untuk electionId tertentu (Alur 2)',
+      'Mendaftarkan identityCommitment pemilih untuk electionId tertentu',
   })
   @ApiResponse({
     status: 201,

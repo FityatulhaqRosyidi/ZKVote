@@ -13,7 +13,7 @@ import { Response } from 'express';
 
 /**
  * Memetakan error revert dari smart contract atau kegagalan RPC viem
- * menjadi HttpException standar sesuai spesifikasi Bagian 6 BACKEND_PLAN.md.
+ * menjadi HttpException standar untuk respons API.
  */
 export function mapBlockchainError(error: unknown): HttpException {
   if (error instanceof HttpException) {

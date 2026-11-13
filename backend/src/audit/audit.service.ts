@@ -12,7 +12,7 @@ export class AuditService {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Alur 6: Mengembalikan paket audit lengkap untuk verifikasi independen oleh Auditor / Pemilih:
+   * Mengembalikan paket audit lengkap untuk verifikasi independen oleh Auditor / Pemilih:
    * - Metadata pemilihan, daftar kandidat, dan anggota grup Semaphore terdaftar
    * - Daftar encryptedBallot + nullifier + txHash
    * - Hasil akhir perhitungan suara, auditBundleHash, dan verifikasi integritas hash ulang
@@ -148,7 +148,7 @@ export class AuditService {
   }
 
   /**
-   * Verifikasi resi suara individu berdasarkan nullifier atau txHash (PS-02).
+   * Verifikasi resi suara individu berdasarkan nullifier atau txHash.
    */
   async verifyBallotReceipt(electionId: number, nullifierOrTxHash: string) {
     const query = nullifierOrTxHash.trim();

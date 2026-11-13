@@ -151,7 +151,7 @@ export class RegistryService {
   }
 
   /**
-   * Alur 2: Registrasi komitmen pemilih untuk pemilihan tertentu.
+   * Mendaftarkan identityCommitment pemilih untuk pemilihan tertentu.
    */
   async registerCommitment(voterId: string, dto: RegisterCommitmentDto) {
     const normalizedCommitment = this.validateIdentityCommitment(

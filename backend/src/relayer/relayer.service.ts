@@ -33,8 +33,8 @@ export class RelayerService {
   ) {}
 
   /**
-   * Alur 4: Menerima surat suara terenkripsi & ZKP secara anonim, melakukan pre-validation
-   * sesuai logika MockBallotBox (backend/src/tally/tally.ts), mengelola antrean nonce,
+   * Menerima surat suara terenkripsi & ZKP secara anonim, melakukan pre-validation
+   * kriptografi dan status pemilihan, mengelola antrean nonce,
    * dan mengirimkan transaksi castVote ke VotingContract.sol.
    */
   async submitVote(dto: SubmitVoteDto) {

@@ -1,5 +1,25 @@
 {
   "name": "zkvote-oracle",
+  "version": "0.1.0",
+  "description": "ZKVote Eligibility Oracle — Off-chain to On-chain Semaphore Group Synchronizer",
   "private": true,
-  "version": "0.1.0"
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "tsx src/index.ts",
+    "dev": "tsx watch src/index.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@semaphore-protocol/core": "^4.14.3",
+    "dotenv": "^16.4.7",
+    "ethers": "^6.13.5",
+    "viem": "^2.23.0",
+    "zod": "^4.1.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
 }

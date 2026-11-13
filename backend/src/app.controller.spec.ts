@@ -4,7 +4,7 @@ import { AppService } from './app.service';
 import { PrismaService } from './prisma/prisma.service';
 import { SNARK_FIELD } from '../../packages/crypto/ballot-format';
 
-describe('AppController (Fase 1 Bootstrap & Crypto Import)', () => {
+describe('AppController (Health Check & Crypto Configuration)', () => {
   let appController: AppController;
 
   beforeEach(async () => {

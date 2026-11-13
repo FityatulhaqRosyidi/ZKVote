@@ -13,7 +13,7 @@ import {
   verifySnapshotSignature,
 } from './registry.service';
 
-describe('RegistryService (Fase 2 — Voter Registry & Oracle Snapshot)', () => {
+describe('RegistryService (Voter Commitment Registration & Oracle Snapshot)', () => {
   let registryService: RegistryService;
 
   const mockPrisma = {

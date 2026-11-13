@@ -25,7 +25,7 @@ jest.mock('@semaphore-protocol/core', () => {
   };
 });
 
-describe('RelayerService (Fase 4 — Transaction Relayer & Nonce Queue)', () => {
+describe('RelayerService (Anonymous Vote Relayer & Sequential Nonce Queue)', () => {
   let relayerService: RelayerService;
   const mockedVerifyProof = semaphoreCore.verifyProof as jest.MockedFunction<
     typeof semaphoreCore.verifyProof

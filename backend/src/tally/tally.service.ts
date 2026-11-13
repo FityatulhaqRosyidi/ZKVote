@@ -81,7 +81,7 @@ export class TallyService {
   ) {}
 
   /**
-   * Alur 5: Menjalankan perhitungan suara setelah pemilihan ditutup (CLOSED),
+   * Menjalankan perhitungan suara setelah pemilihan ditutup (CLOSED),
    * mendekripsi seluruh BallotEnvelope menggunakan decryptBallot(), membentuk auditBundleHash,
    * dan mempublikasikan hasil ke ResultsRegistry.sol.
    */
