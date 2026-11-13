@@ -13,7 +13,12 @@
     "rootDir": "..",
     "baseUrl": "./",
     "paths": {
-      "@zkvote/crypto/*": ["../packages/crypto/*"]
+      "@zkvote/crypto/*": [
+        "../packages/crypto/*"
+      ],
+      "*": [
+        "./node_modules/*"
+      ]
     },
     "incremental": true,
     "skipLibCheck": true,
@@ -36,4 +41,3 @@
     "dist"
   ]
 }
-

@@ -13,6 +13,7 @@
     "db:up": "docker compose up -d",
     "db:down": "docker compose down",
     "prisma:generate": "prisma generate",
+    "prisma:validate": "prisma validate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:seed": "prisma db seed",
     "prisma:studio": "prisma studio",
@@ -80,6 +81,10 @@
     "moduleNameMapper": {
       "^@zkvote/crypto/(.*)$": "<rootDir>/../../packages/crypto/$1"
     },
+    "moduleDirectories": [
+      "node_modules",
+      "<rootDir>/../node_modules"
+    ],
     "collectCoverageFrom": [
       "**/*.(t|j)s"
     ],
