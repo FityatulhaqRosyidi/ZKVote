@@ -6,6 +6,7 @@ import { BlockchainModule } from './blockchain/blockchain.module';
 import { AuthModule } from './auth/auth.module';
 import { RegistryModule } from './registry/registry.module';
 import { ElectionModule } from './election/election.module';
+import { RelayerModule } from './relayer/relayer.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 
@@ -26,6 +27,7 @@ import { AppService } from './app.service';
     AuthModule,
     RegistryModule,
     ElectionModule,
+    RelayerModule,
   ],
   controllers: [AppController],
   providers: [AppService],
