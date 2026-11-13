@@ -1,0 +1,484 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { ElectionStatus, Prisma, RegistrationStatus } from '@prisma/client';
+import {
+  AbiCoder,
+  Wallet,
+  getBytes,
+  keccak256,
+  verifyMessage,
+} from 'ethers';
+import { SNARK_FIELD } from '@zkvote/crypto/ballot-format';
+import { PrismaService } from '../prisma/prisma.service';
+import { RegisterCommitmentDto } from './dto/register-commitment.dto';
+import {
+  OracleConfirmationItemDto,
+  UpdateOnChainStatusDto,
+} from './dto/update-onchain-status.dto';
+
+export interface EligibilityCommitmentItem {
+  registrationId: string;
+  identityCommitment: string;
+}
+
+export interface SignedEligibilitySnapshot {
+  electionId: number;
+  groupId: string;
+  version: number;
+  issuedAt: number;
+  expiresAt: number;
+  commitments: EligibilityCommitmentItem[];
+  commitmentsHash: string;
+  payloadHash: string;
+  signerAddress: string;
+  signature: string;
+}
+
+const DEFAULT_DEV_SIGNING_KEY =
+  '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
+
+const abiCoder = AbiCoder.defaultAbiCoder();
+
+export function computeCommitmentsHash(
+  commitments: EligibilityCommitmentItem[],
+): string {
+  const registrationIds = commitments.map((c) => c.registrationId);
+  const commitmentValues = commitments.map((c) => BigInt(c.identityCommitment));
+  const encoded = abiCoder.encode(
+    ['string[]', 'uint256[]'],
+    [registrationIds, commitmentValues],
+  );
+  return keccak256(encoded);
+}
+
+export function computeSnapshotPayloadHash(params: {
+  electionId: number;
+  groupId: string;
+  version: number;
+  issuedAt: number;
+  expiresAt: number;
+  commitmentsHash: string;
+}): string {
+  const encoded = abiCoder.encode(
+    [
+      'string',
+      'uint256',
+      'string',
+      'uint256',
+      'uint256',
+      'uint256',
+      'bytes32',
+    ],
+    [
+      'ZKVOTE_ELIGIBILITY_SNAPSHOT_V1',
+      BigInt(params.electionId),
+      params.groupId,
+      BigInt(params.version),
+      BigInt(params.issuedAt),
+      BigInt(params.expiresAt),
+      params.commitmentsHash,
+    ],
+  );
+  return keccak256(encoded);
+}
+
+export function verifySnapshotSignature(
+  snapshot: SignedEligibilitySnapshot,
+): string {
+  const expectedCommitmentsHash = computeCommitmentsHash(snapshot.commitments);
+  if (expectedCommitmentsHash !== snapshot.commitmentsHash) {
+    throw new Error('Snapshot commitmentsHash mismatch');
+  }
+
+  const expectedPayloadHash = computeSnapshotPayloadHash({
+    electionId: snapshot.electionId,
+    groupId: snapshot.groupId,
+    version: snapshot.version,
+    issuedAt: snapshot.issuedAt,
+    expiresAt: snapshot.expiresAt,
+    commitmentsHash: snapshot.commitmentsHash,
+  });
+
+  if (expectedPayloadHash !== snapshot.payloadHash) {
+    throw new Error('Snapshot payloadHash mismatch');
+  }
+
+  return verifyMessage(getBytes(expectedPayloadHash), snapshot.signature);
+}
+
+@Injectable()
+export class RegistryService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly configService: ConfigService,
+  ) {}
+
+  /**
+   * Memvalidasi bahwa identityCommitment adalah bilangan bulat positif
+   * dalam medan skalar SNARK (0 < commitment < SNARK_FIELD).
+   */
+  validateIdentityCommitment(rawCommitment: string): string {
+    const trimmed = rawCommitment?.trim();
+    if (!trimmed || !/^(?:[1-9]\d*|0x[0-9a-fA-F]+)$/.test(trimmed)) {
+      throw new BadRequestException(
+        'Format identityCommitment tidak valid: harus berupa bilangan bulat uint256',
+      );
+    }
+
+    let value: bigint;
+    try {
+      value = BigInt(trimmed);
+    } catch {
+      throw new BadRequestException(
+        'Format identityCommitment tidak dapat dikonversi ke BigInt',
+      );
+    }
+
+    if (value <= 0n || value >= SNARK_FIELD) {
+      throw new BadRequestException(
+        'Nilai identityCommitment berada di luar batas medan skalar SNARK (0 < commitment < SNARK_FIELD)',
+      );
+    }
+
+    return value.toString();
+  }
+
+  /**
+   * Alur 2: Registrasi komitmen pemilih untuk pemilihan tertentu.
+   */
+  async registerCommitment(voterId: string, dto: RegisterCommitmentDto) {
+    const normalizedCommitment = this.validateIdentityCommitment(
+      dto.identityCommitment,
+    );
+
+    const voter = await this.prisma.voter.findUnique({
+      where: { id: voterId },
+    });
+
+    if (!voter) {
+      throw new UnauthorizedException('Data pemilih tidak ditemukan');
+    }
+
+    if (!voter.isEligible) {
+      throw new ForbiddenException(
+        'Registrasi ditolak: Pemilih tidak memiliki hak pilih',
+      );
+    }
+
+    const election = await this.prisma.electionMetadata.findUnique({
+      where: { electionId: dto.electionId },
+    });
+
+    if (!election) {
+      throw new NotFoundException(
+        `Pemilihan dengan electionId=${dto.electionId} tidak ditemukan`,
+      );
+    }
+
+    if (
+      election.status !== ElectionStatus.REGISTRATION &&
+      election.status !== ElectionStatus.DRAFT
+    ) {
+      throw new ForbiddenException(
+        `Registrasi ditolak: Pemilihan tidak sedang dalam fase registrasi (status saat ini: ${election.status})`,
+      );
+    }
+
+    // Cek apakah pemilih sudah pernah mendaftar di electionId ini
+    const existingByVoter = await this.prisma.voterRegistration.findUnique({
+      where: {
+        voterId_electionId: {
+          voterId,
+          electionId: dto.electionId,
+        },
+      },
+    });
+
+    if (existingByVoter) {
+      throw new ConflictException(
+        'Registrasi ditolak: Pemilih sudah pernah mendaftarkan komitmen pada pemilihan ini',
+      );
+    }
+
+    // Cek apakah identityCommitment sudah pernah digunakan di electionId ini
+    const existingByCommitment = await this.prisma.voterRegistration.findUnique(
+      {
+        where: {
+          electionId_identityCommitment: {
+            electionId: dto.electionId,
+            identityCommitment: normalizedCommitment,
+          },
+        },
+      },
+    );
+
+    if (existingByCommitment) {
+      throw new ConflictException(
+        'Registrasi ditolak: Identity commitment sudah terdaftar pada pemilihan ini',
+      );
+    }
+
+    try {
+      const registration = await this.prisma.voterRegistration.create({
+        data: {
+          voterId,
+          electionId: dto.electionId,
+          identityCommitment: normalizedCommitment,
+          status: RegistrationStatus.PENDING_APPROVAL,
+        },
+      });
+
+      return {
+        message: 'Registrasi diterima — pending approval',
+        registration: {
+          id: registration.id,
+          electionId: registration.electionId,
+          identityCommitment: registration.identityCommitment,
+          status: registration.status,
+          registeredAt: registration.registeredAt,
+        },
+      };
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'Registrasi ditolak: Duplikasi registrasi pemilih atau identityCommitment',
+        );
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Mengambil status registrasi pemilih untuk electionId tertentu.
+   */
+  async getRegistrationStatus(voterId: string, electionId: number) {
+    const registration = await this.prisma.voterRegistration.findUnique({
+      where: {
+        voterId_electionId: {
+          voterId,
+          electionId,
+        },
+      },
+    });
+
+    if (!registration) {
+      return {
+        electionId,
+        status: RegistrationStatus.UNREGISTERED,
+        identityCommitment: null,
+        leafIndex: null,
+        onChainTxHash: null,
+        registeredAt: null,
+        onChainConfirmedAt: null,
+      };
+    }
+
+    return {
+      id: registration.id,
+      electionId: registration.electionId,
+      status: registration.status,
+      identityCommitment: registration.identityCommitment,
+      leafIndex: registration.leafIndex,
+      onChainTxHash: registration.onChainTxHash,
+      registeredAt: registration.registeredAt,
+      onChainConfirmedAt: registration.onChainConfirmedAt,
+      rejectionReason: registration.rejectionReason,
+    };
+  }
+
+  /**
+   * Membuat Signed Eligibility Snapshot untuk Eligibility Oracle.
+   */
+  async createSignedEligibilitySnapshot(
+    electionId: number,
+  ): Promise<SignedEligibilitySnapshot> {
+    const election = await this.prisma.electionMetadata.findUnique({
+      where: { electionId },
+    });
+
+    if (!election) {
+      throw new NotFoundException(
+        `Pemilihan dengan electionId=${electionId} tidak ditemukan`,
+      );
+    }
+
+    const pendingRegistrations = await this.prisma.voterRegistration.findMany({
+      where: {
+        electionId,
+        status: RegistrationStatus.PENDING_APPROVAL,
+      },
+      orderBy: {
+        registeredAt: 'asc',
+      },
+    });
+
+    const latestSnapshot = await this.prisma.eligibilitySnapshot.findFirst({
+      where: { electionId },
+      orderBy: { version: 'desc' },
+    });
+
+    const version = (latestSnapshot?.version ?? 0) + 1;
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const ttlSeconds = Number(
+      this.configService.get<string>('SNAPSHOT_TTL_SECONDS') ?? 300,
+    );
+    const expiresAt = issuedAt + ttlSeconds;
+
+    const commitments: EligibilityCommitmentItem[] = pendingRegistrations.map(
+      (reg) => ({
+        registrationId: reg.id,
+        identityCommitment: reg.identityCommitment,
+      }),
+    );
+
+    const commitmentsHash = computeCommitmentsHash(commitments);
+    const payloadHash = computeSnapshotPayloadHash({
+      electionId,
+      groupId: election.semaphoreGroupId,
+      version,
+      issuedAt,
+      expiresAt,
+      commitmentsHash,
+    });
+
+    const signingKey =
+      this.configService.get<string>('REGISTRY_SIGNING_KEY') ??
+      DEFAULT_DEV_SIGNING_KEY;
+    const wallet = new Wallet(signingKey);
+    const signature = await wallet.signMessage(getBytes(payloadHash));
+
+    await this.prisma.eligibilitySnapshot.create({
+      data: {
+        electionId,
+        version,
+        payloadHash,
+        signature,
+        expiresAt: new Date(expiresAt * 1000),
+        processed: false,
+      },
+    });
+
+    return {
+      electionId,
+      groupId: election.semaphoreGroupId,
+      version,
+      issuedAt,
+      expiresAt,
+      commitments,
+      commitmentsHash,
+      payloadHash,
+      signerAddress: wallet.address,
+      signature,
+    };
+  }
+
+  /**
+   * Callback dari Eligibility Oracle setelah identityCommitment berhasil
+   * ditambahkan ke Semaphore Group Contract on-chain.
+   */
+  async confirmOnChainRegistrations(dto: UpdateOnChainStatusDto) {
+    const items: OracleConfirmationItemDto[] = [];
+
+    if (Array.isArray(dto.confirmations) && dto.confirmations.length > 0) {
+      items.push(...dto.confirmations);
+    } else if (
+      dto.identityCommitment &&
+      dto.txHash !== undefined &&
+      dto.leafIndex !== undefined
+    ) {
+      items.push({
+        registrationId: dto.registrationId,
+        identityCommitment: dto.identityCommitment,
+        txHash: dto.txHash,
+        leafIndex: dto.leafIndex,
+      });
+    } else {
+      throw new BadRequestException(
+        'Payload konfirmasi harus menyertakan array confirmations atau pasangan (identityCommitment, txHash, leafIndex)',
+      );
+    }
+
+    const election = await this.prisma.electionMetadata.findUnique({
+      where: { electionId: dto.electionId },
+    });
+
+    if (!election) {
+      throw new NotFoundException(
+        `Pemilihan dengan electionId=${dto.electionId} tidak ditemukan`,
+      );
+    }
+
+    const now = new Date();
+    const updatedRecords = [];
+
+    for (const item of items) {
+      const normalizedCommitment = this.validateIdentityCommitment(
+        item.identityCommitment,
+      );
+
+      const registration = await this.prisma.voterRegistration.findUnique({
+        where: {
+          electionId_identityCommitment: {
+            electionId: dto.electionId,
+            identityCommitment: normalizedCommitment,
+          },
+        },
+      });
+
+      if (!registration) {
+        throw new NotFoundException(
+          `Registrasi dengan identityCommitment=${normalizedCommitment} pada electionId=${dto.electionId} tidak ditemukan`,
+        );
+      }
+
+      const updated = await this.prisma.voterRegistration.update({
+        where: { id: registration.id },
+        data: {
+          status: RegistrationStatus.REGISTERED,
+          leafIndex: item.leafIndex,
+          onChainTxHash: item.txHash,
+          onChainConfirmedAt: now,
+        },
+      });
+
+      updatedRecords.push({
+        registrationId: updated.id,
+        identityCommitment: updated.identityCommitment,
+        status: updated.status,
+        leafIndex: updated.leafIndex,
+        onChainTxHash: updated.onChainTxHash,
+        onChainConfirmedAt: updated.onChainConfirmedAt,
+      });
+    }
+
+    if (dto.snapshotVersion !== undefined) {
+      await this.prisma.eligibilitySnapshot.updateMany({
+        where: {
+          electionId: dto.electionId,
+          version: dto.snapshotVersion,
+        },
+        data: {
+          processed: true,
+        },
+      });
+    }
+
+    return {
+      electionId: dto.electionId,
+      snapshotVersion: dto.snapshotVersion ?? null,
+      confirmedCount: updatedRecords.length,
+      confirmations: updatedRecords,
+    };
+  }
+}
+
