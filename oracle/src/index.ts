@@ -9,6 +9,16 @@ import {
   validateIdentityCommitmentBound,
 } from './verifier/snapshot-verifier';
 import { ExternalEligibilitySourceClient } from './clients/external-source';
+import {
+  ELECTION_MANAGER_ABI,
+  OracleBlockchainClient,
+  SEMAPHORE_GROUP_ABI,
+} from './clients/blockchain-client';
+import {
+  MerkleRootReconciler,
+  computeLocalSemaphoreRoot,
+  sortAndValidateIndexedMembers,
+} from './sync/root-reconciler';
 
 export {
   env,
@@ -21,6 +31,12 @@ export {
   signEligibilitySnapshot,
   validateIdentityCommitmentBound,
   ExternalEligibilitySourceClient,
+  OracleBlockchainClient,
+  ELECTION_MANAGER_ABI,
+  SEMAPHORE_GROUP_ABI,
+  MerkleRootReconciler,
+  computeLocalSemaphoreRoot,
+  sortAndValidateIndexedMembers,
 };
 
 if (require.main === module) {
@@ -31,6 +47,8 @@ if (require.main === module) {
     maxTtlSeconds: config.SNAPSHOT_MAX_TTL_SECONDS,
     stateStore,
   });
+  const blockchainClient = new OracleBlockchainClient({ config });
+  const rootReconciler = new MerkleRootReconciler(blockchainClient);
 
   console.log(
     JSON.stringify({
@@ -39,11 +57,12 @@ if (require.main === module) {
       msg: 'Eligibility Oracle service initialized',
       chainId: config.CHAIN_ID,
       rpcUrl: config.BESU_RPC_URL,
+      oracleAddress: blockchainClient.getOracleAddress(),
       registrySignerAddress: config.REGISTRY_SIGNER_ADDRESS,
       pollIntervalMs: config.POLL_INTERVAL_MS,
       batchSize: config.BATCH_SIZE,
       verifierReady: Boolean(verifier),
+      reconcilerReady: Boolean(rootReconciler),
     }),
   );
 }
-
