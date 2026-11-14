@@ -15,10 +15,16 @@ import {
   SEMAPHORE_GROUP_ABI,
 } from './clients/blockchain-client';
 import {
+  RegistryHttpError,
+  VoterRegistryClient,
+  withExponentialBackoff,
+} from './clients/registry-client';
+import {
   MerkleRootReconciler,
   computeLocalSemaphoreRoot,
   sortAndValidateIndexedMembers,
 } from './sync/root-reconciler';
+import { EligibilitySyncWorker } from './sync/sync-worker';
 
 export {
   env,
@@ -34,9 +40,13 @@ export {
   OracleBlockchainClient,
   ELECTION_MANAGER_ABI,
   SEMAPHORE_GROUP_ABI,
+  VoterRegistryClient,
+  RegistryHttpError,
+  withExponentialBackoff,
   MerkleRootReconciler,
   computeLocalSemaphoreRoot,
   sortAndValidateIndexedMembers,
+  EligibilitySyncWorker,
 };
 
 if (require.main === module) {
@@ -48,7 +58,20 @@ if (require.main === module) {
     stateStore,
   });
   const blockchainClient = new OracleBlockchainClient({ config });
-  const rootReconciler = new MerkleRootReconciler(blockchainClient);
+  const registryClient = new VoterRegistryClient({ config });
+  const reconciler = new MerkleRootReconciler(blockchainClient);
+
+  const worker = new EligibilitySyncWorker({
+    config,
+    registryClient,
+    blockchainClient,
+    verifier,
+    stateStore,
+    reconciler,
+    electionIds: [1],
+    batchSize: config.BATCH_SIZE,
+    pollIntervalMs: config.POLL_INTERVAL_MS,
+  });
 
   console.log(
     JSON.stringify({
@@ -61,8 +84,15 @@ if (require.main === module) {
       registrySignerAddress: config.REGISTRY_SIGNER_ADDRESS,
       pollIntervalMs: config.POLL_INTERVAL_MS,
       batchSize: config.BATCH_SIZE,
-      verifierReady: Boolean(verifier),
-      reconcilerReady: Boolean(rootReconciler),
     }),
   );
+
+  worker.start();
+
+  const shutdown = () => {
+    worker.stop();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
