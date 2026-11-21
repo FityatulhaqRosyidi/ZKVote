@@ -8,6 +8,11 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test:crypto": "tsx tests/crypto/e2e.ts"
+    "test:crypto": "tsx tests/crypto/e2e.ts",
+    "chain:init": "bash blockchain/besu/scripts/init.sh",
+    "chain:reset": "bash blockchain/besu/scripts/init.sh --force",
+    "chain:up": "docker compose -f blockchain/docker-compose.yml up -d",
+    "chain:down": "docker compose -f blockchain/docker-compose.yml down",
+    "chain:logs": "docker compose -f blockchain/docker-compose.yml logs -f"
   }
 }

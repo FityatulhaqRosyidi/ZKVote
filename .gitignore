@@ -5,4 +5,7 @@ backend/secrets/
 *.log
 blockchain/besu/keys/
 blockchain/besu/data/
-blockchain/besu/generated/keys/
+blockchain/besu/generated/
+blockchain/besu/config/genesis.json
+blockchain/besu/config/static-nodes.json
+blockchain/besu/config/validator.json
