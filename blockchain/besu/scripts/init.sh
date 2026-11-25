@@ -2,6 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BLOCKCHAIN_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+COMPOSE_FILE="${BLOCKCHAIN_DIR}/docker-compose.yml"
 FORCE=false
 
 for arg in "$@"; do
@@ -20,6 +22,10 @@ done
 echo "=== ZKVote Besu QBFT Initialization ==="
 
 if [[ "${FORCE}" == "true" ]]; then
+  if [[ -f "${COMPOSE_FILE}" ]]; then
+    echo "[init] Stopping any running Besu containers before resetting..."
+    docker compose -f "${COMPOSE_FILE}" down --remove-orphans >/dev/null 2>&1 || true
+  fi
   bash "${SCRIPT_DIR}/generate-keys.sh" --force
   bash "${SCRIPT_DIR}/generate-genesis.sh" --reset-data
 else
