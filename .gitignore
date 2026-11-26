@@ -9,3 +9,6 @@ blockchain/besu/generated/
 blockchain/besu/config/genesis.json
 blockchain/besu/config/static-nodes.json
 blockchain/besu/config/validator.json
+smart-contract/artifacts/
+smart-contract/cache/
+smart-contract/typechain-types/
