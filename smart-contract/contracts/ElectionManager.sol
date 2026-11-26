@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
 import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
@@ -42,29 +43,30 @@ contract ElectionManager is AccessControl {
     error MissingMerkleRoot(uint256 electionId);
     error MissingKeyId(uint256 electionId);
     error InvalidMerkleTreeDepth(uint256 electionId, uint256 merkleTreeDepth);
+    error ZeroAddress();
 
-    event ElectionCreated(uint256 electionId);
-    event MerkleRootUpdated(uint256 electionId, uint256 merkleRoot, uint256 merkleTreeDepth);
-    event ElectionFinalized(uint256 electionId);
-    event VotingOpenedEarly(uint256 electionId, uint64 newStartTime);
-    event VotingClosedEarly(uint256 electionId);
-    event ElectionTallied(uint256 electionId);
+    event ElectionCreated(uint256 indexed electionId);
+    event MerkleRootUpdated(uint256 indexed electionId, uint256 merkleRoot, uint256 merkleTreeDepth);
+    event ElectionFinalized(uint256 indexed electionId);
+    event VotingOpenedEarly(uint256 indexed electionId, uint64 newStartTime);
+    event VotingClosedEarly(uint256 indexed electionId);
+    event ElectionTallied(uint256 indexed electionId);
 
 
     constructor(address admin, address oracle) {
         if (admin == address(0) || oracle == address(0)) {
-            revert("Admin and Oracle addresses must be non-zero");
+            revert ZeroAddress();
         }
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(ADMIN_ROLE, admin);
         _grantRole(ORACLE_ROLE, oracle);
     }
 
-    function createElection(bytes32 keyId, uint64 startTime, uint64 endTime) public onlyRole(ADMIN_ROLE) returns (uint256 electionId) {
+    function createElection(bytes32 keyId, uint64 startTime, uint64 endTime) external onlyRole(ADMIN_ROLE) returns (uint256 electionId) {
         if (keyId == bytes32(0)) {
             revert MissingKeyId(nextElectionId);
         }
-        if (endTime <= startTime) {
+        if (endTime <= startTime && endTime <= block.timestamp) {
             revert InvalidTimeRange(startTime, endTime);
         }
 
@@ -83,7 +85,7 @@ contract ElectionManager is AccessControl {
         emit ElectionCreated(electionId);
     }
 
-    function setMerkleRoot(uint256 electionId, uint256 merkleRoot, uint256 merkleTreeDepth) public onlyRole(ORACLE_ROLE) {
+    function setMerkleRoot(uint256 electionId, uint256 merkleRoot, uint256 merkleTreeDepth) external onlyRole(ORACLE_ROLE) {
         Election storage election = elections[electionId];
         if (!election.exists) {
             revert ElectionNotFound(electionId);
@@ -104,7 +106,7 @@ contract ElectionManager is AccessControl {
         emit MerkleRootUpdated(electionId, merkleRoot, merkleTreeDepth);
     }
 
-    function finalizeElection(uint256 electionId) public onlyRole(ADMIN_ROLE) {
+    function finalizeElection(uint256 electionId) external onlyRole(ADMIN_ROLE) {
         Election storage election = elections[electionId];
         if (!election.exists) {
             revert ElectionNotFound(electionId);
@@ -115,7 +117,7 @@ contract ElectionManager is AccessControl {
         if (election.merkleRoot == 0) {
             revert MissingMerkleRoot(electionId);
         }
-        if (block.timestamp >= election.endTime) {
+        if (block.timestamp > election.endTime) {
             revert InvalidTimeRange(election.startTime, election.endTime);
         }
 
@@ -124,7 +126,7 @@ contract ElectionManager is AccessControl {
         emit ElectionFinalized(electionId);
     }
 
-    function openVotingNow(uint256 electionId) public onlyRole(ADMIN_ROLE) {
+    function openVotingNow(uint256 electionId) external  onlyRole(ADMIN_ROLE) {
         Election storage election = elections[electionId];
         if (!election.exists) {
             revert ElectionNotFound(electionId);
@@ -139,12 +141,13 @@ contract ElectionManager is AccessControl {
         emit VotingOpenedEarly(electionId, election.startTime);
     }
 
-    function closeVotingNow(uint256 electionId) public onlyRole(ADMIN_ROLE) {
+    function closeVotingNow(uint256 electionId) external onlyRole(ADMIN_ROLE) {
         Election storage election = elections[electionId];
         if (!election.exists) {
             revert ElectionNotFound(electionId);
         }
-        if (election.status != StoredStatus.Finalized) {
+        EffectiveStatus effectiveStatus = getEffectiveStatus(electionId);
+        if (effectiveStatus != EffectiveStatus.Voting) {
             revert InvalidStatus(electionId, election.status);
         }
 
@@ -153,7 +156,7 @@ contract ElectionManager is AccessControl {
         emit VotingClosedEarly(electionId);
     }
 
-    function markTallied(uint256 electionId) public onlyRole(RESULTS_ROLE) {
+    function markTallied(uint256 electionId) external onlyRole(RESULTS_ROLE) {
         Election storage election = elections[electionId];
         if (!election.exists) {
             revert ElectionNotFound(electionId);
@@ -187,7 +190,7 @@ contract ElectionManager is AccessControl {
         } else if (election.status == StoredStatus.Finalized) {
             if (block.timestamp < election.startTime) {
                 return EffectiveStatus.Scheduled;
-            } else if (block.timestamp >= election.startTime && block.timestamp <= election.endTime) {
+            } else if (block.timestamp >= election.startTime && block.timestamp < election.endTime) {
                 return EffectiveStatus.Voting;
             } else {
                 return EffectiveStatus.Closed;
