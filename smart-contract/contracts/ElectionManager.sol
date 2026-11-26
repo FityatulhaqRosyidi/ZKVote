@@ -66,7 +66,7 @@ contract ElectionManager is AccessControl {
         if (keyId == bytes32(0)) {
             revert MissingKeyId(nextElectionId);
         }
-        if (endTime <= startTime && endTime <= block.timestamp) {
+        if (endTime <= startTime || endTime <= block.timestamp) {
             revert InvalidTimeRange(startTime, endTime);
         }
 
@@ -117,7 +117,7 @@ contract ElectionManager is AccessControl {
         if (election.merkleRoot == 0) {
             revert MissingMerkleRoot(electionId);
         }
-        if (block.timestamp > election.endTime) {
+        if (block.timestamp >= election.endTime) {
             revert InvalidTimeRange(election.startTime, election.endTime);
         }
 
