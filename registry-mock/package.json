@@ -1,0 +1,17 @@
+{
+  "name": "zkvote-registry-mock",
+  "version": "0.1.0",
+  "description": "Mock Sistem Akademik / Daftar Pemilih Tetap (DPT) Eksternal untuk Pengujian Eligibility Oracle ZKVote",
+  "private": true,
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "dev": "tsx watch src/server.ts",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
+

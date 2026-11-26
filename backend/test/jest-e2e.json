@@ -1,0 +1,13 @@
+{
+  "moduleFileExtensions": ["js", "json", "ts"],
+  "rootDir": ".",
+  "testEnvironment": "node",
+  "testRegex": ".e2e-spec.ts$",
+  "transform": {
+    "^.+\\.(t|j)s$": "ts-jest"
+  },
+  "moduleNameMapper": {
+    "^@zkvote/crypto/(.*)$": "<rootDir>/../../packages/crypto/$1",
+    "^ethers$": "<rootDir>/../node_modules/ethers"
+  }
+}

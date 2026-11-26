@@ -78,7 +78,7 @@ export async function decryptBallot(
 
   const aesKey = await crypto.subtle.unwrapKey(
     "raw",
-    getBytes(ballot.wrappedKey),
+    getBytes(ballot.wrappedKey) as BufferSource,
     rsaPrivateKey,
     "RSA-OAEP",
     {
@@ -92,29 +92,29 @@ export async function decryptBallot(
   const plaintext = await crypto.subtle.decrypt(
     {
       name: "AES-GCM",
-      iv: getBytes(ballot.iv),
+      iv: getBytes(ballot.iv) as BufferSource,
       additionalData: ballotAAD(
         ballot.electionId,
         ballot.keyId
-      )
-    },
-    aesKey,
-    getBytes(ballot.ciphertext)
+      ) as BufferSource
+},
+aesKey,
+getBytes(ballot.ciphertext) as BufferSource
   )
 
-  const decoded = JSON.parse(
-    new TextDecoder().decode(plaintext)
-  )
+const decoded = JSON.parse(
+  new TextDecoder().decode(plaintext)
+)
 
-  if (
-    typeof decoded.electionId !== "string" ||
-    typeof decoded.candidateId !== "string" ||
-    decoded.electionId !== ballot.electionId
-  ) {
-    throw new Error("Invalid ballot plaintext")
-  }
+if (
+  typeof decoded.electionId !== "string" ||
+  typeof decoded.candidateId !== "string" ||
+  decoded.electionId !== ballot.electionId
+) {
+  throw new Error("Invalid ballot plaintext")
+}
 
-  return decoded
+return decoded
 }
 
 // Mock
@@ -127,7 +127,7 @@ export class MockBallotBox {
     private readonly election: ElectionContext,
     private readonly officialRoot: string,
     private readonly expectedKeyId: string
-  ) {}
+  ) { }
 
   async submit(
     submission: VoteSubmission
