@@ -10,6 +10,8 @@ export interface EligibilityCommitmentItem {
   registrationId: string;
   /** BigInt string (0 < commitment < SNARK_FIELD) */
   identityCommitment: string;
+  /** NIM / NIK pemilih dari sistem akademik eksternal (opsional untuk verifikasi silang DPT) */
+  externalId?: string;
   /** Hash bukti kelayakan opsional dari sistem akademik eksternal (registry-mock) */
   externalEligibilityProof?: string;
 }
@@ -54,6 +56,9 @@ export interface ElectionOnChainState {
   groupId: string;
   phase: ElectionPhaseStatus;
   frozenMerkleRoot?: string | null;
+  merkleTreeDepth?: number;
+  startTime?: number;
+  endTime?: number;
 }
 
 export type SnapshotVerificationErrorCode =
@@ -68,5 +73,6 @@ export type SnapshotVerificationErrorCode =
   | 'INVALID_SIGNATURE'
   | 'UNAUTHORIZED_SIGNER'
   | 'ELECTION_NOT_IN_REGISTRATION'
-  | 'MERKLE_ROOT_FROZEN';
+  | 'MERKLE_ROOT_FROZEN'
+  | 'EXTERNAL_ELIGIBILITY_REJECTED';
 

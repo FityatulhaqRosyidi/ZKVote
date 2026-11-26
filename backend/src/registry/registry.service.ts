@@ -385,6 +385,13 @@ export class RegistryService {
   /**
    * Callback dari Eligibility Oracle setelah identityCommitment berhasil
    * ditambahkan ke Semaphore Group Contract on-chain.
+   *
+   * Catatan Keamanan & Trust Model (OR-05):
+   * - Endpoint ini dilindungi oleh OracleApiKeyGuard dan menerima laporan konfirmasi
+   *   dari layanan Eligibility Oracle yang terautentikasi.
+   * - Validasi ini mengikat setiap item konfirmasi terhadap electionId, registrationId,
+   *   format txHash, keunikan leafIndex dalam batch, fase pemilihan, dan versi snapshot,
+   *   serta menangani replay callback secara idempoten dan menolak overwrite yang konflik.
    */
   async confirmOnChainRegistrations(dto: UpdateOnChainStatusDto) {
     const items: OracleConfirmationItemDto[] = [];
@@ -418,6 +425,43 @@ export class RegistryService {
       );
     }
 
+    if (
+      election.status !== undefined &&
+      election.status !== ElectionStatus.REGISTRATION &&
+      election.status !== ElectionStatus.DRAFT
+    ) {
+      throw new ForbiddenException(
+        `Konfirmasi registrasi ditolak: Pemilihan tidak sedang dalam fase registrasi (status saat ini: ${election.status})`,
+      );
+    }
+
+    if (dto.snapshotVersion !== undefined) {
+      if (!Number.isInteger(dto.snapshotVersion) || dto.snapshotVersion < 1) {
+        throw new BadRequestException(
+          `Versi snapshot (${dto.snapshotVersion}) tidak valid`,
+        );
+      }
+
+      const targetSnapshot = await this.prisma.eligibilitySnapshot.findFirst({
+        where: {
+          electionId: dto.electionId,
+          version: dto.snapshotVersion,
+        },
+      });
+
+      if (
+        targetSnapshot &&
+        targetSnapshot.version === dto.snapshotVersion &&
+        targetSnapshot.electionId !== dto.electionId
+      ) {
+        throw new BadRequestException(
+          `Snapshot version=${dto.snapshotVersion} tidak terikat pada electionId=${dto.electionId}`,
+        );
+      }
+    }
+
+    const seenCommitments = new Set<string>();
+    const seenLeafIndices = new Set<number>();
     const now = new Date();
     const updatedRecords = [];
 
@@ -425,6 +469,33 @@ export class RegistryService {
       const normalizedCommitment = this.validateIdentityCommitment(
         item.identityCommitment,
       );
+
+      const trimmedTxHash = item.txHash?.trim();
+      if (!trimmedTxHash || !/^0x[0-9a-fA-F]+$/.test(trimmedTxHash)) {
+        throw new BadRequestException(
+          `Format txHash tidak valid untuk identityCommitment=${normalizedCommitment}`,
+        );
+      }
+
+      if (!Number.isInteger(item.leafIndex) || item.leafIndex < 0) {
+        throw new BadRequestException(
+          `leafIndex tidak valid (${item.leafIndex}) untuk identityCommitment=${normalizedCommitment}`,
+        );
+      }
+
+      if (seenCommitments.has(normalizedCommitment)) {
+        throw new BadRequestException(
+          `Duplikasi identityCommitment (${normalizedCommitment}) di dalam satu payload callback konfirmasi`,
+        );
+      }
+      seenCommitments.add(normalizedCommitment);
+
+      if (seenLeafIndices.has(item.leafIndex)) {
+        throw new BadRequestException(
+          `Duplikasi leafIndex (${item.leafIndex}) di dalam satu payload callback konfirmasi`,
+        );
+      }
+      seenLeafIndices.add(item.leafIndex);
 
       const registration = await this.prisma.voterRegistration.findUnique({
         where: {
@@ -441,12 +512,49 @@ export class RegistryService {
         );
       }
 
+      if (
+        item.registrationId &&
+        registration.id &&
+        item.registrationId.trim() !== registration.id
+      ) {
+        throw new BadRequestException(
+          `registrationId (${item.registrationId}) tidak cocok dengan record registrasi (${registration.id}) untuk komitmen ${normalizedCommitment}`,
+        );
+      }
+
+      if (registration.status === RegistrationStatus.REJECTED) {
+        throw new ForbiddenException(
+          `Registrasi dengan identityCommitment=${normalizedCommitment} telah berstatus REJECTED dan tidak dapat dikonfirmasi`,
+        );
+      }
+
+      if (registration.status === RegistrationStatus.REGISTERED) {
+        if (
+          registration.leafIndex === item.leafIndex &&
+          registration.onChainTxHash === trimmedTxHash
+        ) {
+          updatedRecords.push({
+            registrationId: registration.id,
+            identityCommitment: registration.identityCommitment,
+            status: registration.status,
+            leafIndex: registration.leafIndex,
+            onChainTxHash: registration.onChainTxHash,
+            onChainConfirmedAt: registration.onChainConfirmedAt,
+          });
+          continue;
+        }
+
+        throw new ConflictException(
+          `Konflik konfirmasi on-chain: komitmen ${normalizedCommitment} sudah terdaftar dengan leafIndex=${registration.leafIndex} dan txHash=${registration.onChainTxHash}`,
+        );
+      }
+
       const updated = await this.prisma.voterRegistration.update({
         where: { id: registration.id },
         data: {
           status: RegistrationStatus.REGISTERED,
           leafIndex: item.leafIndex,
-          onChainTxHash: item.txHash,
+          onChainTxHash: trimmedTxHash,
           onChainConfirmedAt: now,
         },
       });

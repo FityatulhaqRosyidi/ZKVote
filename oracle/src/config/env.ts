@@ -19,6 +19,40 @@ const ethereumAddressSchema = z
   })
   .transform((val) => getAddress(val));
 
+const booleanEnvSchema = z
+  .union([z.boolean(), z.string()])
+  .optional()
+  .transform((val) => {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'string') {
+      const normalized = val.trim().toLowerCase();
+      return normalized === 'true' || normalized === '1' || normalized === 'yes';
+    }
+    return false;
+  });
+
+const electionIdsEnvSchema = z
+  .union([z.string(), z.array(z.number().int().positive())])
+  .optional()
+  .transform((val) => {
+    if (Array.isArray(val)) {
+      return val.length > 0 ? val : [1];
+    }
+    if (!val || !val.trim()) {
+      return [1];
+    }
+    const parsed = val
+      .split(',')
+      .map((part) => Number(part.trim()))
+      .filter((num) => Number.isInteger(num) && num > 0);
+    if (parsed.length === 0) {
+      throw new Error(
+        'ELECTION_IDS harus berisi daftar bilangan bulat positif dipisahkan koma (contoh: 1,2)',
+      );
+    }
+    return Array.from(new Set(parsed));
+  });
+
 export const oracleEnvSchema = z.object({
   NODE_ENV: z
     .enum(['development', 'test', 'production'])
@@ -65,6 +99,15 @@ export const oracleEnvSchema = z.object({
     .trim()
     .url('EXTERNAL_REGISTRY_URL harus berupa URL HTTP/HTTPS yang valid')
     .default('http://127.0.0.1:3002'),
+  REQUIRE_EXTERNAL_ELIGIBILITY: booleanEnvSchema.default(false),
+  ELECTION_IDS: electionIdsEnvSchema.default([1]),
+  AUTO_DISCOVER_ELECTIONS: booleanEnvSchema.default(true),
+  SYNC_MERKLE_ROOT_ON_CHAIN: booleanEnvSchema.default(false),
+  ORACLE_STATE_FILE_PATH: z
+    .string()
+    .trim()
+    .min(1, 'ORACLE_STATE_FILE_PATH tidak boleh kosong')
+    .default('./data/oracle-state.json'),
   POLL_INTERVAL_MS: z.coerce
     .number()
     .int()

@@ -48,6 +48,7 @@ export const commitmentItemSchema = z.object({
     .string()
     .trim()
     .min(1, 'identityCommitment tidak boleh kosong'),
+  externalId: z.string().trim().min(1).optional(),
   externalEligibilityProof: z.string().trim().optional(),
 });
 
@@ -215,6 +216,7 @@ export async function signEligibilitySnapshot(
         c.identityCommitment,
         idx,
       ),
+      ...(c.externalId ? { externalId: c.externalId.trim() } : {}),
       ...(c.externalEligibilityProof
         ? { externalEligibilityProof: c.externalEligibilityProof }
         : {}),
@@ -417,6 +419,7 @@ export class SnapshotVerifier {
       normalizedCommitments.push({
         registrationId: regId,
         identityCommitment: normalizedCommitment,
+        ...(item.externalId ? { externalId: item.externalId.trim() } : {}),
         ...(item.externalEligibilityProof
           ? { externalEligibilityProof: item.externalEligibilityProof }
           : {}),

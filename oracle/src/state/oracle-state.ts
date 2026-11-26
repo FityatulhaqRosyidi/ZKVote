@@ -1,18 +1,39 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
+import { OracleConfirmationPayload } from '../types/snapshot';
 
 export interface PersistedOracleState {
   lastProcessedVersionByElection: Record<string, number>;
   registeredCommitmentsByElection: Record<string, string[]>;
+  pendingConfirmationsByElection?: Record<string, OracleConfirmationPayload>;
+  lastSyncedMerkleRootByElection?: Record<
+    string,
+    { merkleRoot: string; merkleTreeDepth: number; txHash?: string }
+  >;
 }
 
 /**
  * Menyimpan state versi snapshot terakhir yang telah diproses per electionId
- * (proteksi anti-replay) serta daftar komitmen yang sudah terkonfirmasi on-chain.
+ * (proteksi anti-replay), daftar komitmen yang sudah terkonfirmasi on-chain,
+ * serta antrean callback konfirmasi yang belum terkirim ke backend saat terjadi restart.
  */
 export class OracleStateStore {
   private readonly lastProcessedVersion = new Map<number, number>();
   private readonly registeredCommitments = new Map<number, Set<string>>();
+  private readonly pendingConfirmations = new Map<
+    number,
+    OracleConfirmationPayload
+  >();
+  private readonly lastSyncedMerkleRoot = new Map<
+    number,
+    { merkleRoot: string; merkleTreeDepth: number; txHash?: string }
+  >();
   private readonly stateFilePath?: string;
 
   constructor(options?: { stateFilePath?: string }) {
@@ -20,6 +41,10 @@ export class OracleStateStore {
     if (this.stateFilePath) {
       this.loadFromDisk();
     }
+  }
+
+  getStateFilePath(): string | undefined {
+    return this.stateFilePath;
   }
 
   getLastProcessedVersion(electionId: number): number {
@@ -65,6 +90,42 @@ export class OracleStateStore {
     this.saveToDisk();
   }
 
+  setPendingConfirmation(
+    electionId: number,
+    payload: OracleConfirmationPayload,
+  ): void {
+    this.pendingConfirmations.set(electionId, payload);
+    this.saveToDisk();
+  }
+
+  getPendingConfirmation(
+    electionId: number,
+  ): OracleConfirmationPayload | undefined {
+    return this.pendingConfirmations.get(electionId);
+  }
+
+  clearPendingConfirmation(electionId: number): void {
+    if (this.pendingConfirmations.delete(electionId)) {
+      this.saveToDisk();
+    }
+  }
+
+  setLastSyncedMerkleRoot(
+    electionId: number,
+    info: { merkleRoot: string; merkleTreeDepth: number; txHash?: string },
+  ): void {
+    this.lastSyncedMerkleRoot.set(electionId, info);
+    this.saveToDisk();
+  }
+
+  getLastSyncedMerkleRoot(
+    electionId: number,
+  ):
+    | { merkleRoot: string; merkleTreeDepth: number; txHash?: string }
+    | undefined {
+    return this.lastSyncedMerkleRoot.get(electionId);
+  }
+
   markSnapshotProcessed(
     electionId: number,
     version: number,
@@ -79,12 +140,15 @@ export class OracleStateStore {
       }
       set.add(normalized);
     }
+    this.pendingConfirmations.delete(electionId);
     this.setLastProcessedVersion(electionId, version);
   }
 
   reset(): void {
     this.lastProcessedVersion.clear();
     this.registeredCommitments.clear();
+    this.pendingConfirmations.clear();
+    this.lastSyncedMerkleRoot.clear();
     this.saveToDisk();
   }
 
@@ -94,6 +158,9 @@ export class OracleStateStore {
     }
 
     const raw = readFileSync(this.stateFilePath, 'utf-8');
+    if (!raw.trim()) {
+      return;
+    }
     const parsed = JSON.parse(raw) as Partial<PersistedOracleState>;
 
     if (parsed.lastProcessedVersionByElection) {
@@ -117,6 +184,37 @@ export class OracleStateStore {
             electionId,
             new Set(commitments.map((c) => BigInt(c).toString())),
           );
+        }
+      }
+    }
+
+    if (parsed.pendingConfirmationsByElection) {
+      for (const [key, payload] of Object.entries(
+        parsed.pendingConfirmationsByElection,
+      )) {
+        const electionId = Number(key);
+        if (
+          Number.isInteger(electionId) &&
+          payload &&
+          Array.isArray(payload.confirmations)
+        ) {
+          this.pendingConfirmations.set(electionId, payload);
+        }
+      }
+    }
+
+    if (parsed.lastSyncedMerkleRootByElection) {
+      for (const [key, info] of Object.entries(
+        parsed.lastSyncedMerkleRootByElection,
+      )) {
+        const electionId = Number(key);
+        if (
+          Number.isInteger(electionId) &&
+          info &&
+          typeof info.merkleRoot === 'string' &&
+          typeof info.merkleTreeDepth === 'number'
+        ) {
+          this.lastSyncedMerkleRoot.set(electionId, info);
         }
       }
     }
@@ -145,9 +243,24 @@ export class OracleStateStore {
           Array.from(set),
         ]),
       ),
+      pendingConfirmationsByElection: Object.fromEntries(
+        Array.from(this.pendingConfirmations.entries()).map(([k, payload]) => [
+          String(k),
+          payload,
+        ]),
+      ),
+      lastSyncedMerkleRootByElection: Object.fromEntries(
+        Array.from(this.lastSyncedMerkleRoot.entries()).map(([k, info]) => [
+          String(k),
+          info,
+        ]),
+      ),
     };
 
-    writeFileSync(this.stateFilePath, JSON.stringify(data, null, 2), 'utf-8');
+    const serialized = JSON.stringify(data, null, 2);
+    const tmpPath = `${this.stateFilePath}.tmp`;
+    writeFileSync(tmpPath, serialized, 'utf-8');
+    renameSync(tmpPath, this.stateFilePath);
   }
 }
 

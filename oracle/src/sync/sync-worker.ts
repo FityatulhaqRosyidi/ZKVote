@@ -1,7 +1,9 @@
 import {
   AddMemberTxResult,
   OracleBlockchainClient,
+  SetMerkleRootTxResult,
 } from '../clients/blockchain-client';
+import { ExternalEligibilitySourceClient } from '../clients/external-source';
 import {
   OracleConfirmationResponse,
   RetryOptions,
@@ -53,6 +55,7 @@ export interface SyncCycleResult {
   recoveredIdempotentCount: number;
   confirmations: OracleConfirmationItem[];
   reconciliation?: RootReconciliationResult;
+  merkleRootSync?: SetMerkleRootTxResult;
   backendResponse?: OracleConfirmationResponse;
   errorCode?: SnapshotVerificationErrorCode;
   errorMessage?: string;
@@ -63,7 +66,8 @@ export interface EligibilitySyncWorkerDependencies {
   registryClient: Pick<
     VoterRegistryClient,
     'getSignedSnapshot' | 'confirmRegistrations'
-  >;
+  > &
+    Partial<Pick<VoterRegistryClient, 'discoverActiveElections'>>;
   blockchainClient: Pick<
     OracleBlockchainClient,
     | 'getElectionOnChainState'
@@ -71,7 +75,22 @@ export interface EligibilitySyncWorkerDependencies {
     | 'getOnChainMerkleTreeRoot'
     | 'registerCommitmentOnChain'
     | 'registerCommitmentsBatchOnChain'
+  > &
+    Partial<
+      Pick<
+        OracleBlockchainClient,
+        | 'getOnChainMerkleTreeDepth'
+        | 'setElectionMerkleRootOnChain'
+        | 'discoverOnChainActiveElections'
+      >
+    >;
+  externalSourceClient?: Pick<
+    ExternalEligibilitySourceClient,
+    'verifyVoterEligibility'
   >;
+  requireExternalEligibility?: boolean;
+  syncMerkleRootOnChain?: boolean;
+  autoDiscoverElections?: boolean;
   verifier: SnapshotVerifier;
   stateStore: OracleStateStore;
   reconciler?: MerkleRootReconciler;
@@ -111,7 +130,8 @@ export class EligibilitySyncWorker {
   private readonly registryClient: Pick<
     VoterRegistryClient,
     'getSignedSnapshot' | 'confirmRegistrations'
-  >;
+  > &
+    Partial<Pick<VoterRegistryClient, 'discoverActiveElections'>>;
   private readonly blockchainClient: Pick<
     OracleBlockchainClient,
     | 'getElectionOnChainState'
@@ -119,11 +139,27 @@ export class EligibilitySyncWorker {
     | 'getOnChainMerkleTreeRoot'
     | 'registerCommitmentOnChain'
     | 'registerCommitmentsBatchOnChain'
+  > &
+    Partial<
+      Pick<
+        OracleBlockchainClient,
+        | 'getOnChainMerkleTreeDepth'
+        | 'setElectionMerkleRootOnChain'
+        | 'discoverOnChainActiveElections'
+      >
+    >;
+  private readonly externalSourceClient?: Pick<
+    ExternalEligibilitySourceClient,
+    'verifyVoterEligibility'
   >;
+  private readonly requireExternalEligibility: boolean;
+  private readonly syncMerkleRootOnChain: boolean;
+  private readonly autoDiscoverElections: boolean;
   private readonly verifier: SnapshotVerifier;
   private readonly stateStore: OracleStateStore;
   private readonly reconciler: MerkleRootReconciler;
   private readonly activeElectionIds: Set<number>;
+  private readonly closedElectionIds = new Set<number>();
   private readonly batchSize: number;
   private readonly pollIntervalMs: number;
   private readonly useBatchContractCall: boolean;
@@ -137,11 +173,23 @@ export class EligibilitySyncWorker {
     this.config = deps.config ?? defaultEnv;
     this.registryClient = deps.registryClient;
     this.blockchainClient = deps.blockchainClient;
+    this.externalSourceClient = deps.externalSourceClient;
+    this.requireExternalEligibility =
+      deps.requireExternalEligibility ??
+      this.config.REQUIRE_EXTERNAL_ELIGIBILITY ??
+      false;
+    this.syncMerkleRootOnChain =
+      deps.syncMerkleRootOnChain ??
+      this.config.SYNC_MERKLE_ROOT_ON_CHAIN ??
+      false;
+    this.autoDiscoverElections = deps.autoDiscoverElections ?? false;
     this.verifier = deps.verifier;
     this.stateStore = deps.stateStore;
     this.reconciler =
       deps.reconciler ?? new MerkleRootReconciler(this.blockchainClient);
-    this.activeElectionIds = new Set(deps.electionIds ?? [1]);
+    this.activeElectionIds = new Set(
+      deps.electionIds ?? this.config.ELECTION_IDS ?? [1],
+    );
     this.batchSize = deps.batchSize ?? this.config.BATCH_SIZE;
     this.pollIntervalMs = deps.pollIntervalMs ?? this.config.POLL_INTERVAL_MS;
     this.useBatchContractCall = deps.useBatchContractCall ?? false;
@@ -159,11 +207,206 @@ export class EligibilitySyncWorker {
   }
 
   addElection(electionId: number): void {
+    this.closedElectionIds.delete(electionId);
     this.activeElectionIds.add(electionId);
   }
 
   removeElection(electionId: number): void {
     this.activeElectionIds.delete(electionId);
+  }
+
+  /**
+   * Menemukan electionId aktif secara dinamis dari Backend Voter Registry API dan/atau ElectionManager on-chain (OR-03).
+   */
+  async discoverActiveElections(): Promise<number[]> {
+    const newlyAdded: number[] = [];
+
+    const sources: Array<() => Promise<number[]>> = [];
+    if (typeof this.registryClient.discoverActiveElections === 'function') {
+      sources.push(() => this.registryClient.discoverActiveElections!());
+    }
+    if (
+      typeof this.blockchainClient.discoverOnChainActiveElections === 'function'
+    ) {
+      sources.push(() =>
+        this.blockchainClient.discoverOnChainActiveElections!(),
+      );
+    }
+
+    for (const fetchSource of sources) {
+      try {
+        const discovered = await fetchSource();
+        for (const id of discovered) {
+          if (
+            Number.isInteger(id) &&
+            id > 0 &&
+            !this.closedElectionIds.has(id) &&
+            !this.activeElectionIds.has(id)
+          ) {
+            this.activeElectionIds.add(id);
+            newlyAdded.push(id);
+          }
+        }
+      } catch {
+        // Jangan gagalkan siklus polling apabila endpoint discovery opsional gagal
+      }
+    }
+
+    if (newlyAdded.length > 0) {
+      this.logger({
+        level: 'info',
+        event: 'ELECTIONS_DISCOVERED',
+        message: `Menemukan pemilihan aktif baru: ${newlyAdded.join(', ')}`,
+        details: {
+          newlyAdded,
+          activeElectionIds: this.getActiveElectionIds(),
+        },
+      });
+    }
+
+    return this.getActiveElectionIds();
+  }
+
+  /**
+   * Mengirim ulang callback konfirmasi yang tertunda dari state file setelah Oracle restart (OR-04).
+   */
+  async flushPendingConfirmations(
+    electionId: number,
+  ): Promise<OracleConfirmationResponse | null> {
+    const pending = this.stateStore.getPendingConfirmation(electionId);
+    if (!pending) {
+      return null;
+    }
+
+    const response = await withExponentialBackoff(
+      () => this.registryClient.confirmRegistrations(pending),
+      this.retryOptions,
+    );
+
+    this.stateStore.markSnapshotProcessed(
+      electionId,
+      pending.snapshotVersion,
+      pending.confirmations.map((c) => c.identityCommitment),
+    );
+
+    this.logger({
+      level: 'info',
+      event: 'PENDING_CONFIRMATION_RECOVERED',
+      electionId,
+      snapshotVersion: pending.snapshotVersion,
+      message: `Berhasil memulihkan callback konfirmasi tertunda untuk ${pending.confirmations.length} komitmen setelah restart`,
+    });
+
+    return response;
+  }
+
+  /**
+   * Merekonsiliasi Merkle root Semaphore Group terhadap ElectionManager dan menetapkan/membekukan root resmi on-chain (OR-02).
+   */
+  async syncAndFreezeElectionMerkleRoot(
+    electionId: number,
+    groupIdOverride?: string,
+  ): Promise<SetMerkleRootTxResult> {
+    if (
+      typeof this.blockchainClient.setElectionMerkleRootOnChain !== 'function'
+    ) {
+      throw new Error(
+        'blockchainClient tidak menyediakan fungsi setElectionMerkleRootOnChain',
+      );
+    }
+
+    const electionState =
+      await this.blockchainClient.getElectionOnChainState(electionId);
+    const resolvedGroupId =
+      groupIdOverride ?? electionState?.groupId ?? String(electionId);
+
+    if (
+      electionState &&
+      groupIdOverride &&
+      electionState.groupId !== groupIdOverride
+    ) {
+      throw new Error(
+        `groupId (${groupIdOverride}) tidak konsisten dengan groupId ElectionManager (${electionState.groupId}) untuk electionId=${electionId}`,
+      );
+    }
+
+    const allEvents = await withExponentialBackoff(
+      () => this.blockchainClient.getMemberAddedEvents(resolvedGroupId),
+      this.retryOptions,
+    );
+
+    if (allEvents.length === 0) {
+      throw new Error(
+        `Tidak ada anggota terdaftar pada Semaphore Group groupId=${resolvedGroupId} untuk electionId=${electionId}`,
+      );
+    }
+
+    const localMembers: IndexedGroupMember[] = allEvents.map((e) => ({
+      leafIndex: e.leafIndex,
+      identityCommitment: e.identityCommitment,
+    }));
+
+    const reconciliation = await this.reconciler.reconcileGroupRoot({
+      groupId: resolvedGroupId,
+      localMembers,
+    });
+
+    if (!reconciliation.matched) {
+      throw new Error(
+        `Rekonsiliasi Merkle root gagal untuk groupId=${resolvedGroupId}: localRoot=${reconciliation.localRoot}, onChainRoot=${reconciliation.onChainRoot}`,
+      );
+    }
+
+    const onChainDepth =
+      typeof this.blockchainClient.getOnChainMerkleTreeDepth === 'function'
+        ? await this.blockchainClient.getOnChainMerkleTreeDepth(resolvedGroupId)
+        : null;
+
+    if (
+      onChainDepth !== null &&
+      onChainDepth > 0 &&
+      onChainDepth < reconciliation.merkleTreeDepth
+    ) {
+      throw new Error(
+        `Ketidaksesuaian Merkle tree depth untuk groupId=${resolvedGroupId}: onChainDepth=${onChainDepth} < localDepth=${reconciliation.merkleTreeDepth}`,
+      );
+    }
+
+    const resolvedDepth = onChainDepth ?? reconciliation.merkleTreeDepth;
+
+    const txResult = await withExponentialBackoff(
+      () =>
+        this.blockchainClient.setElectionMerkleRootOnChain!({
+          electionId,
+          groupId: resolvedGroupId,
+          merkleRoot: reconciliation.onChainRoot,
+          merkleTreeDepth: resolvedDepth,
+        }),
+      this.retryOptions,
+    );
+
+    this.stateStore.setLastSyncedMerkleRoot(electionId, {
+      merkleRoot: txResult.merkleRoot,
+      merkleTreeDepth: txResult.merkleTreeDepth,
+      txHash: txResult.txHash ?? undefined,
+    });
+
+    this.logger({
+      level: 'info',
+      event: 'ELECTION_MERKLE_ROOT_SYNCED',
+      electionId,
+      message: `Merkle root resmi electionId=${electionId} berhasil disinkronisasi ke ElectionManager`,
+      details: {
+        groupId: resolvedGroupId,
+        merkleRoot: txResult.merkleRoot,
+        merkleTreeDepth: txResult.merkleTreeDepth,
+        memberCount: reconciliation.memberCount,
+        txHash: txResult.txHash,
+        alreadySynced: txResult.alreadySynced,
+      },
+    });
+
+    return txResult;
   }
 
   /**
@@ -202,6 +445,7 @@ export class EligibilitySyncWorker {
           error.code === 'MERKLE_ROOT_FROZEN'
         ) {
           this.activeElectionIds.delete(electionId);
+          this.closedElectionIds.add(electionId);
           this.logger({
             level: 'warn',
             event: 'REGISTRATION_CLOSED',
@@ -270,6 +514,90 @@ export class EligibilitySyncWorker {
         recoveredIdempotentCount: 0,
         confirmations: [],
       };
+    }
+
+    // 4b. Verifikasi kelayakan ke sumber DPT eksternal apabila dikonfigurasi (OR-01)
+    if (this.externalSourceClient) {
+      for (const item of verified.normalizedCommitments) {
+        if (!item.externalId) {
+          if (this.requireExternalEligibility) {
+            const msg = `Komitmen registrationId=${item.registrationId} tidak menyertakan externalId yang diwajibkan untuk verifikasi DPT eksternal`;
+            this.logger({
+              level: 'warn',
+              event: 'SECURITY_WARN',
+              electionId,
+              snapshotVersion: verified.version,
+              message: msg,
+              details: {
+                registrationId: item.registrationId,
+                identityCommitment: item.identityCommitment,
+              },
+            });
+            return {
+              status: 'REJECTED_SNAPSHOT',
+              electionId,
+              groupId: verified.groupId,
+              snapshotVersion: verified.version,
+              processedCount: 0,
+              newlyAddedOnChainCount: 0,
+              recoveredIdempotentCount: 0,
+              confirmations: [],
+              errorCode: 'EXTERNAL_ELIGIBILITY_REJECTED',
+              errorMessage: msg,
+            };
+          }
+          continue;
+        }
+
+        const extResult = await withExponentialBackoff(
+          () =>
+            this.externalSourceClient!.verifyVoterEligibility({
+              externalId: item.externalId!,
+              electionId,
+              identityCommitment: item.identityCommitment,
+            }),
+          this.retryOptions,
+        );
+
+        const proofMismatch =
+          Boolean(item.externalEligibilityProof) &&
+          Boolean(extResult.externalEligibilityProof) &&
+          item.externalEligibilityProof!.toLowerCase() !==
+            extResult.externalEligibilityProof!.toLowerCase();
+
+        if (!extResult.eligible || proofMismatch) {
+          const reason = proofMismatch
+            ? 'EXTERNAL_ELIGIBILITY_PROOF_MISMATCH'
+            : (extResult.reason ?? 'VOTER_INELIGIBLE_EXTERNAL');
+          const msg = `Pemilih externalId=${item.externalId} (registrationId=${item.registrationId}) ditolak oleh sumber DPT eksternal: ${reason}`;
+          this.logger({
+            level: 'warn',
+            event: 'SECURITY_WARN',
+            electionId,
+            snapshotVersion: verified.version,
+            message: msg,
+            details: {
+              registrationId: item.registrationId,
+              externalId: item.externalId,
+              identityCommitment: item.identityCommitment,
+              reason,
+            },
+          });
+
+          return {
+            status: 'REJECTED_SNAPSHOT',
+            electionId,
+            groupId: verified.groupId,
+            snapshotVersion: verified.version,
+            processedCount: 0,
+            newlyAddedOnChainCount: 0,
+            recoveredIdempotentCount: 0,
+            confirmations: [],
+            errorCode: 'EXTERNAL_ELIGIBILITY_REJECTED',
+            errorMessage: msg,
+          };
+        }
+      }
     }
 
     // 5. Proses komitmen dalam potongan batch (BATCH_SIZE) ke Semaphore Group Contract
@@ -359,19 +687,54 @@ export class EligibilitySyncWorker {
       });
     }
 
-    // 8. Kirim callback konfirmasi ke Backend Voter Registry API
+    // 7b. Opsional: Sinkronisasi Merkle root & depth ke ElectionManager on-chain (OR-02)
+    let merkleRootSync: SetMerkleRootTxResult | undefined;
+    if (
+      this.syncMerkleRootOnChain &&
+      reconciliation.matched &&
+      typeof this.blockchainClient.setElectionMerkleRootOnChain === 'function'
+    ) {
+      const onChainDepth =
+        typeof this.blockchainClient.getOnChainMerkleTreeDepth === 'function'
+          ? await this.blockchainClient.getOnChainMerkleTreeDepth(
+              verified.groupId,
+            )
+          : null;
+      const resolvedDepth = onChainDepth ?? reconciliation.merkleTreeDepth;
+
+      merkleRootSync = await withExponentialBackoff(
+        () =>
+          this.blockchainClient.setElectionMerkleRootOnChain!({
+            electionId,
+            groupId: verified.groupId,
+            merkleRoot: reconciliation.onChainRoot,
+            merkleTreeDepth: resolvedDepth,
+          }),
+        this.retryOptions,
+      );
+
+      this.stateStore.setLastSyncedMerkleRoot(electionId, {
+        merkleRoot: merkleRootSync.merkleRoot,
+        merkleTreeDepth: merkleRootSync.merkleTreeDepth,
+        txHash: merkleRootSync.txHash ?? undefined,
+      });
+    }
+
+    // 8. Simpan pending confirmation ke persistent stateStore sebelum callback (OR-04), lalu kirim ke Backend Voter Registry API
     const confirmationPayload: OracleConfirmationPayload = {
       electionId,
       snapshotVersion: verified.version,
       confirmations,
     };
 
+    this.stateStore.setPendingConfirmation(electionId, confirmationPayload);
+
     const backendResponse = await withExponentialBackoff(
       () => this.registryClient.confirmRegistrations(confirmationPayload),
       this.retryOptions,
     );
 
-    // 9. Tandai versi snapshot & komitmen telah selesai diproses di stateStore
+    // 9. Tandai versi snapshot & komitmen telah selesai diproses di stateStore (sekaligus menghapus pendingConfirmation)
     this.stateStore.markSnapshotProcessed(
       electionId,
       verified.version,
@@ -390,6 +753,7 @@ export class EligibilitySyncWorker {
         recoveredIdempotentCount,
         merkleRootMatched: reconciliation.matched,
         onChainRoot: reconciliation.onChainRoot,
+        merkleTreeDepth: reconciliation.merkleTreeDepth,
       },
     });
 
@@ -403,6 +767,7 @@ export class EligibilitySyncWorker {
       recoveredIdempotentCount,
       confirmations,
       reconciliation,
+      merkleRootSync,
       backendResponse,
     };
   }
@@ -419,6 +784,10 @@ export class EligibilitySyncWorker {
     const results: SyncCycleResult[] = [];
 
     try {
+      if (this.autoDiscoverElections) {
+        await this.discoverActiveElections();
+      }
+
       for (const electionId of Array.from(this.activeElectionIds)) {
         try {
           const res = await this.syncElectionOnce(electionId);

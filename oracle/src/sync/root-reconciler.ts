@@ -15,11 +15,34 @@ export interface RootReconciliationResult {
   matched: boolean;
   localRoot: string;
   onChainRoot: string;
+  merkleTreeDepth: number;
   reconstructedRootFromEvents?: string;
   resyncedFromChain: boolean;
   memberCount: number;
   canonicalMembers: IndexedGroupMember[];
   missingFromLocal: OnChainMemberAddedRecord[];
+}
+
+/**
+ * Menghitung Merkle tree root dan depth lokal menggunakan Group dari @semaphore-protocol/core
+ * berdasarkan urutan leafIndex komitmen.
+ */
+export function computeLocalSemaphoreTree(
+  orderedCommitments: Array<string | bigint>,
+): { root: string; depth: number; size: number } {
+  if (orderedCommitments.length === 0) {
+    return { root: '0', depth: 1, size: 0 };
+  }
+
+  const normalized = orderedCommitments.map((c, idx) =>
+    BigInt(validateIdentityCommitmentBound(c.toString(), idx)),
+  );
+  const group = new Group(normalized);
+  return {
+    root: group.root.toString(),
+    depth: Math.max(1, group.depth),
+    size: group.size,
+  };
 }
 
 /**
@@ -29,15 +52,7 @@ export interface RootReconciliationResult {
 export function computeLocalSemaphoreRoot(
   orderedCommitments: Array<string | bigint>,
 ): string {
-  if (orderedCommitments.length === 0) {
-    return '0';
-  }
-
-  const normalized = orderedCommitments.map((c, idx) =>
-    BigInt(validateIdentityCommitmentBound(c.toString(), idx)),
-  );
-  const group = new Group(normalized);
-  return group.root.toString();
+  return computeLocalSemaphoreTree(orderedCommitments).root;
 }
 
 /**
@@ -104,9 +119,10 @@ export class MerkleRootReconciler {
       params.localMembers,
     );
 
-    const localRoot = computeLocalSemaphoreRoot(
+    const localTree = computeLocalSemaphoreTree(
       ordered.map((m) => m.identityCommitment),
     );
+    const localRoot = localTree.root;
     const onChainRoot =
       await this.blockchainClient.getOnChainMerkleTreeRoot(groupIdStr);
 
@@ -116,6 +132,7 @@ export class MerkleRootReconciler {
         matched: true,
         localRoot,
         onChainRoot,
+        merkleTreeDepth: localTree.depth,
         resyncedFromChain: false,
         memberCount: ordered.length,
         canonicalMembers: ordered,
@@ -134,9 +151,10 @@ export class MerkleRootReconciler {
       identityCommitment: e.identityCommitment,
     }));
 
-    const reconstructedRootFromEvents = computeLocalSemaphoreRoot(
+    const reconstructedTree = computeLocalSemaphoreTree(
       canonicalMembers.map((m) => m.identityCommitment),
     );
+    const reconstructedRootFromEvents = reconstructedTree.root;
 
     const localCommitmentSet = new Set(
       ordered.map((m) => `${m.leafIndex}:${m.identityCommitment}`),
@@ -151,6 +169,7 @@ export class MerkleRootReconciler {
       matched: reconstructedRootFromEvents === onChainRoot,
       localRoot,
       onChainRoot,
+      merkleTreeDepth: reconstructedTree.depth,
       reconstructedRootFromEvents,
       resyncedFromChain: true,
       memberCount: canonicalMembers.length,

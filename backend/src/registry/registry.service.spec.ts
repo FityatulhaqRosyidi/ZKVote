@@ -275,6 +275,74 @@ describe('RegistryService (Voter Commitment Registration & Oracle Snapshot)', ()
         data: { processed: true },
       });
     });
+
+    it('menangani replay callback yang identik secara idempoten dan menolak overwrite konflik atau callback di luar fase registrasi (OR-05)', async () => {
+      const confirmedAt = new Date('2026-11-13T01:00:00Z');
+      mockPrisma.electionMetadata.findUnique.mockResolvedValue({
+        electionId: 1,
+        status: ElectionStatus.REGISTRATION,
+      });
+      mockPrisma.voterRegistration.findUnique.mockResolvedValue({
+        id: 'reg-1',
+        electionId: 1,
+        identityCommitment: validCommitment,
+        status: RegistrationStatus.REGISTERED,
+        leafIndex: 0,
+        onChainTxHash: '0xabc123',
+        onChainConfirmedAt: confirmedAt,
+      });
+
+      // 1. Replay identik -> sukses idempoten tanpa memanggil voterRegistration.update lagi
+      const replayResult = await registryService.confirmOnChainRegistrations({
+        electionId: 1,
+        snapshotVersion: 4,
+        confirmations: [
+          {
+            registrationId: 'reg-1',
+            identityCommitment: validCommitment,
+            txHash: '0xabc123',
+            leafIndex: 0,
+          },
+        ],
+      });
+      expect(replayResult.confirmedCount).toBe(1);
+      expect(mockPrisma.voterRegistration.update).not.toHaveBeenCalled();
+
+      // 2. Overwrite dengan leafIndex atau txHash berbeda -> harus ditolak (409 Conflict)
+      await expect(
+        registryService.confirmOnChainRegistrations({
+          electionId: 1,
+          snapshotVersion: 4,
+          confirmations: [
+            {
+              registrationId: 'reg-1',
+              identityCommitment: validCommitment,
+              txHash: '0xdef456',
+              leafIndex: 1,
+            },
+          ],
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      // 3. Pemilihan sudah berada pada fase VOTING -> callback ditolak (403 Forbidden)
+      mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+        electionId: 1,
+        status: ElectionStatus.VOTING,
+      });
+      await expect(
+        registryService.confirmOnChainRegistrations({
+          electionId: 1,
+          confirmations: [
+            {
+              registrationId: 'reg-1',
+              identityCommitment: validCommitment,
+              txHash: '0xabc123',
+              leafIndex: 0,
+            },
+          ],
+        }),
+      ).rejects.toThrow(ForbiddenException);
+    });
   });
 });
 

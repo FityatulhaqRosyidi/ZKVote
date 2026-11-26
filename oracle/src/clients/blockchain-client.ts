@@ -23,8 +23,16 @@ import { validateIdentityCommitmentBound } from '../verifier/snapshot-verifier';
 
 export const ELECTION_MANAGER_ABI = parseAbi([
   'function getElection(uint256 electionId) view returns (string title, uint8 status, uint256 groupId, bytes32 frozenMerkleRoot, bytes32 encryptionKeyId, uint256 startTime, uint256 endTime)',
+  'function setMerkleRoot(uint256 electionId, uint256 merkleRoot, uint256 merkleTreeDepth) external',
+  'function freezeMerkleRoot(uint256 electionId, bytes32 merkleRoot) external',
   'event ElectionCreated(uint256 indexed electionId, uint256 indexed groupId, string title, uint256 startTime, uint256 endTime)',
   'event ElectionClosed(uint256 indexed electionId, uint256 timestamp)',
+  'event MerkleRootUpdated(uint256 indexed electionId, uint256 merkleRoot, uint256 merkleTreeDepth)',
+]);
+
+export const ELECTION_MANAGER_STRUCT_ABI = parseAbi([
+  'function getElection(uint256 electionId) view returns ((uint256 id, bytes32 keyId, uint256 merkleRoot, uint256 merkleTreeDepth, uint256 startTime, uint256 endTime, uint8 status, bool exists))',
+  'function setMerkleRoot(uint256 electionId, uint256 merkleRoot, uint256 merkleTreeDepth) external',
 ]);
 
 export const SEMAPHORE_GROUP_ABI = parseAbi([
@@ -34,6 +42,7 @@ export const SEMAPHORE_GROUP_ABI = parseAbi([
   'function getMerkleTreeSize(uint256 groupId) view returns (uint256)',
   'event MemberAdded(uint256 indexed groupId, uint256 index, uint256 identityCommitment, uint256 merkleTreeRoot)',
   'event MembersAdded(uint256 indexed groupId, uint256 startIndex, uint256[] identityCommitments, uint256 merkleTreeRoot)',
+  'function getMerkleTreeDepth(uint256 groupId) view returns (uint256)',
 ]);
 
 const ONCHAIN_PHASE_MAP: Record<number, ElectionPhaseStatus> = {
@@ -64,6 +73,16 @@ export interface AddMemberTxResult {
   leafIndex: number;
   newMerkleRoot: string;
   alreadyOnChain: boolean;
+}
+
+export interface SetMerkleRootTxResult {
+  electionId: number;
+  groupId: string;
+  merkleRoot: string;
+  merkleTreeDepth: number;
+  txHash: string | null;
+  blockNumber: number | null;
+  alreadySynced: boolean;
 }
 
 export interface OracleBlockchainClientDependencies {
@@ -150,40 +169,94 @@ export class OracleBlockchainClient {
   /**
    * Membaca status pemilihan dari ElectionManager.sol untuk memvalidasi apakah
    * pemilihan masih dalam fase REGISTRATION dan Merkle root belum dibekukan.
+   * Mendukung baik format tuple ABI maupun struct ABI dari ElectionManager.sol.
    */
   async getElectionOnChainState(
     electionId: number,
   ): Promise<ElectionOnChainState | null> {
     try {
-      const result = (await this.publicClient.readContract({
+      const result = await this.publicClient.readContract({
         address: this.electionManagerAddress,
         abi: ELECTION_MANAGER_ABI,
         functionName: 'getElection',
         args: [BigInt(electionId)],
-      })) as readonly [
-        string,
-        number,
-        bigint,
-        Hex,
-        Hex,
-        bigint,
-        bigint,
-      ];
+      });
 
-      const [, statusIndex, groupId, frozenMerkleRoot] = result;
-      const phase = ONCHAIN_PHASE_MAP[Number(statusIndex)] ?? 'DRAFT';
+      if (Array.isArray(result)) {
+        const [
+          ,
+          statusIndex,
+          groupId,
+          frozenMerkleRoot,
+          ,
+          startTime,
+          endTime,
+        ] = result as unknown as readonly [
+          string,
+          number,
+          bigint,
+          Hex,
+          Hex,
+          bigint,
+          bigint,
+        ];
+        const phase = ONCHAIN_PHASE_MAP[Number(statusIndex)] ?? 'DRAFT';
 
+        const normalizedFrozenRoot =
+          frozenMerkleRoot &&
+          String(frozenMerkleRoot) !== '0' &&
+          String(frozenMerkleRoot).toLowerCase() !== ZERO_BYTES32
+            ? BigInt(frozenMerkleRoot).toString()
+            : null;
+
+        return {
+          electionId,
+          groupId: groupId.toString(),
+          phase,
+          frozenMerkleRoot: normalizedFrozenRoot,
+          startTime: startTime ? Number(startTime) : undefined,
+          endTime: endTime ? Number(endTime) : undefined,
+        };
+      }
+    } catch {
+      // Fallback ke pembacaan struct ABI ElectionManager.sol (SC-04)
+    }
+
+    try {
+      const structResult = (await this.publicClient.readContract({
+        address: this.electionManagerAddress,
+        abi: ELECTION_MANAGER_STRUCT_ABI,
+        functionName: 'getElection',
+        args: [BigInt(electionId)],
+      })) as {
+        id: bigint;
+        keyId: Hex;
+        merkleRoot: bigint;
+        merkleTreeDepth: bigint;
+        startTime: bigint;
+        endTime: bigint;
+        status: number;
+        exists: boolean;
+      };
+
+      if (!structResult || !structResult.exists) {
+        return null;
+      }
+
+      const phase = ONCHAIN_PHASE_MAP[Number(structResult.status)] ?? 'DRAFT';
       const normalizedFrozenRoot =
-        frozenMerkleRoot &&
-        frozenMerkleRoot.toLowerCase() !== ZERO_BYTES32
-          ? BigInt(frozenMerkleRoot).toString()
+        structResult.merkleRoot && structResult.merkleRoot > 0n
+          ? structResult.merkleRoot.toString()
           : null;
 
       return {
         electionId,
-        groupId: groupId.toString(),
+        groupId: structResult.id.toString(),
         phase,
         frozenMerkleRoot: normalizedFrozenRoot,
+        merkleTreeDepth: Number(structResult.merkleTreeDepth),
+        startTime: Number(structResult.startTime),
+        endTime: Number(structResult.endTime),
       };
     } catch {
       return null;
@@ -202,6 +275,155 @@ export class OracleBlockchainClient {
     })) as bigint;
 
     return root.toString();
+  }
+
+  /**
+   * Membaca kedalaman (depth) Merkle tree dari Semaphore Group Contract untuk groupId tertentu.
+   * Mengembalikan null apabila kontrak belum menyediakan view getMerkleTreeDepth.
+   */
+  async getOnChainMerkleTreeDepth(
+    groupId: string | bigint,
+  ): Promise<number | null> {
+    try {
+      const depth = (await this.publicClient.readContract({
+        address: this.semaphoreContractAddress,
+        abi: SEMAPHORE_GROUP_ABI,
+        functionName: 'getMerkleTreeDepth',
+        args: [BigInt(groupId)],
+      })) as bigint;
+
+      return Number(depth);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Menetapkan dan membekukan Merkle tree root beserta depth pada ElectionManager.sol (OR-02).
+   * Bersifat idempoten apabila root dan depth di ElectionManager sudah sama dengan nilai target.
+   */
+  async setElectionMerkleRootOnChain(params: {
+    electionId: number;
+    groupId: string | bigint;
+    merkleRoot: string | bigint;
+    merkleTreeDepth: number;
+  }): Promise<SetMerkleRootTxResult> {
+    const normalizedRoot = BigInt(params.merkleRoot);
+    if (normalizedRoot <= 0n) {
+      throw new Error(
+        `Tidak dapat menetapkan Merkle root kosong/nol pada ElectionManager untuk electionId=${params.electionId}`,
+      );
+    }
+
+    if (
+      !Number.isInteger(params.merkleTreeDepth) ||
+      params.merkleTreeDepth < 1 ||
+      params.merkleTreeDepth > 32
+    ) {
+      throw new Error(
+        `merkleTreeDepth tidak valid (${params.merkleTreeDepth}): harus berada pada rentang 1..32`,
+      );
+    }
+
+    const currentState = await this.getElectionOnChainState(params.electionId);
+    if (
+      currentState &&
+      currentState.frozenMerkleRoot === normalizedRoot.toString() &&
+      (currentState.merkleTreeDepth === undefined ||
+        currentState.merkleTreeDepth === params.merkleTreeDepth)
+    ) {
+      return {
+        electionId: params.electionId,
+        groupId: BigInt(params.groupId).toString(),
+        merkleRoot: normalizedRoot.toString(),
+        merkleTreeDepth: params.merkleTreeDepth,
+        txHash: null,
+        blockNumber: null,
+        alreadySynced: true,
+      };
+    }
+
+    const txHash = await this.walletClient.writeContract({
+      account: this.oracleAccount,
+      chain: this.chain,
+      address: this.electionManagerAddress,
+      abi: ELECTION_MANAGER_ABI,
+      functionName: 'setMerkleRoot',
+      args: [
+        BigInt(params.electionId),
+        normalizedRoot,
+        BigInt(params.merkleTreeDepth),
+      ],
+    });
+
+    const receipt = await this.publicClient.waitForTransactionReceipt({
+      hash: txHash,
+    });
+
+    if (receipt.status === 'reverted') {
+      throw new Error(
+        `Transaksi setMerkleRoot revert di ElectionManager (txHash=${txHash}, electionId=${params.electionId})`,
+      );
+    }
+
+    return {
+      electionId: params.electionId,
+      groupId: BigInt(params.groupId).toString(),
+      merkleRoot: normalizedRoot.toString(),
+      merkleTreeDepth: params.merkleTreeDepth,
+      txHash,
+      blockNumber: Number(receipt.blockNumber),
+      alreadySynced: false,
+    };
+  }
+
+  /**
+   * Menemukan daftar electionId yang aktif pada fase REGISTRATION dari event ElectionCreated on-chain (OR-03).
+   */
+  async discoverOnChainActiveElections(
+    fromBlock: bigint = 0n,
+  ): Promise<number[]> {
+    try {
+      const logs = await this.publicClient.getLogs({
+        address: this.electionManagerAddress,
+        event: ELECTION_MANAGER_ABI[3], // event ElectionCreated
+        fromBlock,
+        toBlock: 'latest',
+      });
+
+      const discoveredIds = new Set<number>();
+      for (const log of logs) {
+        try {
+          const decoded = decodeEventLog({
+            abi: ELECTION_MANAGER_ABI,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (decoded.eventName === 'ElectionCreated') {
+            const id = Number(decoded.args.electionId);
+            if (Number.isInteger(id) && id > 0) {
+              discoveredIds.add(id);
+            }
+          }
+        } catch {
+          // Abaikan log yang tidak cocok
+        }
+      }
+
+      const activeIds: number[] = [];
+      for (const id of discoveredIds) {
+        const state = await this.getElectionOnChainState(id);
+        if (
+          !state ||
+          (state.phase === 'REGISTRATION' && !state.frozenMerkleRoot)
+        ) {
+          activeIds.push(id);
+        }
+      }
+      return activeIds.sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
   }
 
   /**
