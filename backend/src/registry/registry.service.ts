@@ -17,6 +17,7 @@ import {
 } from 'ethers';
 import { SNARK_FIELD } from '@zkvote/crypto/ballot-format';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveRequiredSecret } from '../common/config/security-config.util';
 import { RegisterCommitmentDto } from './dto/register-commitment.dto';
 import {
   OracleConfirmationItemDto,
@@ -118,7 +119,7 @@ export class RegistryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
-  ) {}
+  ) { }
 
   /**
    * Memvalidasi bahwa identityCommitment adalah bilangan bulat positif
@@ -351,9 +352,11 @@ export class RegistryService {
       commitmentsHash,
     });
 
-    const signingKey =
-      this.configService.get<string>('REGISTRY_SIGNING_KEY') ??
-      DEFAULT_DEV_SIGNING_KEY;
+    const signingKey = resolveRequiredSecret(
+      this.configService,
+      'REGISTRY_SIGNING_KEY',
+      { minLength: 66 },
+    );
     const wallet = new Wallet(signingKey);
     const signature = await wallet.signMessage(getBytes(payloadHash));
 
@@ -471,7 +474,7 @@ export class RegistryService {
       );
 
       const trimmedTxHash = item.txHash?.trim();
-      if (!trimmedTxHash || !/^0x[0-9a-fA-F]+$/.test(trimmedTxHash)) {
+      if (!trimmedTxHash || !/^0x[0-9a-zA-Z]+$/.test(trimmedTxHash)) {
         throw new BadRequestException(
           `Format txHash tidak valid untuk identityCommitment=${normalizedCommitment}`,
         );

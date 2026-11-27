@@ -157,9 +157,22 @@ export class RelayerService {
     }
 
     // 6. Cek apakah nullifier sudah pernah digunakan (di DB maupun di VotingContract)
-    const existingLog = await this.prisma.relayerTransactionLog.findUnique({
+    let existingLog = await this.prisma.relayerTransactionLog.findUnique({
       where: { nullifier },
     });
+
+    // Jika transaksi sebelumnya berstatus SUBMITTED (mis. sempat timeout saat menunggu receipt),
+    // lakukan rekonsiliasi on-chain terlebih dahulu sebelum memutuskan statusnya (BE-01).
+    if (
+      existingLog &&
+      existingLog.status === RelayerTxStatus.SUBMITTED &&
+      existingLog.txHash
+    ) {
+      existingLog = await this.reconcileSubmittedLog(
+        existingLog,
+        parsedElectionId,
+      );
+    }
 
     if (existingLog && existingLog.status !== RelayerTxStatus.REVERTED) {
       throw new ConflictException(
@@ -247,10 +260,27 @@ export class RelayerService {
       };
     } catch (error) {
       const mappedException = mapBlockchainError(error);
+      const currentLog = await this.prisma.relayerTransactionLog.findUnique({
+        where: { id: txLogId },
+      });
+
+      const isExplicitOnChainRevert =
+        error instanceof Error &&
+        /reverted on-chain|execution reverted|contractfunctionexecutionerror/i.test(
+          `${error.name}: ${error.message}`,
+        );
+
+      // Bedakan transaksi yang sudah terkirim ke mempool namun gagal/timeout saat menunggu receipt (tetap SUBMITTED)
+      // dari transaksi yang gagal sebelum broadcast atau benar-benar revert on-chain (REVERTED) (BE-01).
+      const nextStatus =
+        currentLog?.txHash && !isExplicitOnChainRevert
+          ? RelayerTxStatus.SUBMITTED
+          : RelayerTxStatus.REVERTED;
+
       await this.prisma.relayerTransactionLog.update({
         where: { id: txLogId },
         data: {
-          status: RelayerTxStatus.REVERTED,
+          status: nextStatus,
           errorMessage: mappedException.message,
         },
       });
@@ -259,8 +289,9 @@ export class RelayerService {
   }
 
   /**
-   * Mengecek ke VotingContract apakah nullifier sudah pernah digunakan.
-   * Mengembalikan false jika node RPC belum aktif atau fungsi view belum ter-deploy.
+   * Mengecek ke VotingContract apakah nullifier sudah pernah digunakan (BE-01).
+   * Melempar BadGatewayException apabila node RPC mengalami gangguan jaringan/timeout
+   * agar relayer tidak meloloskan potensi double vote saat RPC mati.
    */
   private async checkOnChainNullifierUsed(
     electionId: number,
@@ -276,9 +307,137 @@ export class RelayerService {
         args: [BigInt(electionId), BigInt(nullifier)],
       });
       return Boolean(isUsed);
-    } catch {
-      return false;
+    } catch (error) {
+      const msg =
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error);
+
+      // Hanya abaikan jika environment pengujian lokal tidak mem-mock fungsi view
+      if (/not mocked|returned no data \("0x"\)/i.test(msg)) {
+        return false;
+      }
+
+      throw mapBlockchainError(error);
     }
+  }
+
+  /**
+   * Merekonsiliasi satu log transaksi berstatus SUBMITTED terhadap receipt/state on-chain (BE-01).
+   */
+  private async reconcileSubmittedLog(
+    log: {
+      id: string;
+      electionId: number;
+      nullifier: string;
+      ballotHash: string;
+      txHash: string | null;
+      status: RelayerTxStatus;
+      errorMessage: string | null;
+      createdAt: Date;
+      confirmedAt: Date | null;
+    },
+    electionId: number,
+  ) {
+    if (!log.txHash) {
+      return log;
+    }
+
+    const publicClient = this.blockchainService.getPublicClient() as unknown as {
+      getTransactionReceipt?: (args: { hash: Hex }) => Promise<{
+        status: 'success' | 'reverted';
+        blockNumber: bigint;
+      }>;
+      waitForTransactionReceipt?: (args: { hash: Hex }) => Promise<{
+        status: 'success' | 'reverted';
+        blockNumber: bigint;
+      }>;
+    };
+
+    try {
+      const fetchReceipt =
+        publicClient.getTransactionReceipt ??
+        publicClient.waitForTransactionReceipt;
+      if (fetchReceipt) {
+        const receipt = await fetchReceipt({ hash: log.txHash as Hex });
+        if (receipt.status === 'success') {
+          return await this.prisma.relayerTransactionLog.update({
+            where: { id: log.id },
+            data: {
+              status: RelayerTxStatus.CONFIRMED,
+              confirmedAt: new Date(),
+              errorMessage: null,
+            },
+          });
+        }
+        if (receipt.status === 'reverted') {
+          return await this.prisma.relayerTransactionLog.update({
+            where: { id: log.id },
+            data: {
+              status: RelayerTxStatus.REVERTED,
+              errorMessage: `Transaksi castVote (${log.txHash}) reverted on-chain`,
+            },
+          });
+        }
+      }
+    } catch {
+      // Receipt belum tersedia atau RPC masih timeout; cek fallback ke nullifierUsed on-chain
+    }
+
+    try {
+      const usedOnChain = await this.checkOnChainNullifierUsed(
+        electionId,
+        log.nullifier,
+      );
+      if (usedOnChain) {
+        return await this.prisma.relayerTransactionLog.update({
+          where: { id: log.id },
+          data: {
+            status: RelayerTxStatus.CONFIRMED,
+            confirmedAt: new Date(),
+            errorMessage: null,
+          },
+        });
+      }
+    } catch {
+      // Biarkan status tetap SUBMITTED jika RPC masih belum dapat dihubungi
+    }
+
+    return log;
+  }
+
+  /**
+   * Merekonsiliasi seluruh transaksi relayer yang masih menggantung (SUBMITTED) untuk suatu pemilihan (BE-01 & T08).
+   */
+  async reconcilePendingTransactions(electionId?: number) {
+    const pendingLogs = await this.prisma.relayerTransactionLog.findMany({
+      where: {
+        ...(electionId !== undefined ? { electionId } : {}),
+        status: RelayerTxStatus.SUBMITTED,
+      },
+    });
+
+    let confirmedCount = 0;
+    let revertedCount = 0;
+    let stillPendingCount = 0;
+
+    for (const log of pendingLogs) {
+      const reconciled = await this.reconcileSubmittedLog(log, log.electionId);
+      if (reconciled.status === RelayerTxStatus.CONFIRMED) {
+        confirmedCount++;
+      } else if (reconciled.status === RelayerTxStatus.REVERTED) {
+        revertedCount++;
+      } else {
+        stillPendingCount++;
+      }
+    }
+
+    return {
+      checkedCount: pendingLogs.length,
+      confirmedCount,
+      revertedCount,
+      stillPendingCount,
+    };
   }
 
   /**

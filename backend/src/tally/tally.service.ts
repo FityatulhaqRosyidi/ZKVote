@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -14,6 +15,7 @@ import {
   RESULTS_REGISTRY_ABI,
   VOTING_CONTRACT_ABI,
 } from '../blockchain/blockchain.service';
+import { isProductionEnv } from '../common/config/security-config.util';
 import { loadElectionPrivateKey } from '../election/election-keys.util';
 import { mapBlockchainError } from '../common/filters/rpc-exception.filter';
 import { decryptBallot } from './tally';
@@ -92,6 +94,7 @@ export class TallyService {
         candidates: {
           orderBy: { candidateId: 'asc' },
         },
+        auditBundle: true,
       },
     });
 
@@ -101,12 +104,29 @@ export class TallyService {
       );
     }
 
-    if (
-      election.status !== ElectionStatus.CLOSED &&
-      election.status !== ElectionStatus.FINALIZED
-    ) {
+    // BE-05: Cegah tally ulang yang mengubah hasil final apabila pemilihan sudah FINALIZED
+    if (election.status === ElectionStatus.FINALIZED) {
+      throw new ConflictException(
+        `Tally sudah difinalisasi untuk electionId=${electionId}; perhitungan ulang yang mengubah hasil final tidak diizinkan`,
+      );
+    }
+
+    if (election.status !== ElectionStatus.CLOSED) {
       throw new ForbiddenException(
         `Election is still open: Pemilihan harus berstatus CLOSED sebelum proses tally dijalankan (status saat ini: ${election.status})`,
+      );
+    }
+
+    // BE-02: Batasi dto.ballots dan skipOnChainPublish hanya untuk environment test/dev
+    const isProd = isProductionEnv();
+    if (isProd && Array.isArray(dto.ballots) && dto.ballots.length > 0) {
+      throw new ForbiddenException(
+        'Injeksi ballot langsung melalui DTO tidak diizinkan pada mode production; blockchain adalah satu-satunya source of truth',
+      );
+    }
+    if (isProd && dto.skipOnChainPublish) {
+      throw new ForbiddenException(
+        'Opsi skipOnChainPublish tidak diizinkan pada mode production',
       );
     }
 
@@ -221,14 +241,66 @@ export class TallyService {
 
     const auditBundleHash = computeAuditBundleHash(canonicalPayload);
 
-    // 6. Publikasikan hasil ke ResultsRegistry.publishResult(...) di blockchain
-    let publishedTxHash: string | null = null;
-    if (!dto.skipOnChainPublish) {
+    // BE-05: Pemulihan kegagalan parsial antara publikasi on-chain dan commit DB:
+    // 1. Cek apakah auditBundle di DB atau ResultsRegistry on-chain sudah memiliki publikasi sebelumnya
+    let publishedTxHash: string | null =
+      election.auditBundle?.publishedTxHash ?? null;
+
+    if (
+      election.auditBundle?.publishedTxHash &&
+      election.auditBundle.auditBundleHash.toLowerCase() !==
+        auditBundleHash.toLowerCase()
+    ) {
+      throw new ConflictException(
+        `Terdapat publikasi hasil sebelumnya (${election.auditBundle.publishedTxHash}) dengan auditBundleHash berbeda (${election.auditBundle.auditBundleHash} != ${auditBundleHash})`,
+      );
+    }
+
+    const existingOnChainResult =
+      typeof this.blockchainService.readOnChainPublishedResult === 'function'
+        ? await this.blockchainService.readOnChainPublishedResult(electionId)
+        : null;
+
+    if (existingOnChainResult?.published) {
+      if (
+        existingOnChainResult.auditBundleHash.toLowerCase() !==
+        auditBundleHash.toLowerCase()
+      ) {
+        throw new ConflictException(
+          `Hasil di ResultsRegistry on-chain (${existingOnChainResult.auditBundleHash}) berbeda dengan hasil perhitungan lokal (${auditBundleHash})`,
+        );
+      }
+    }
+
+    // 6. Publikasikan hasil ke ResultsRegistry.publishResult(...) di blockchain jika belum terpublikasi
+    if (
+      !dto.skipOnChainPublish &&
+      !publishedTxHash &&
+      !existingOnChainResult?.published
+    ) {
       publishedTxHash = await this.publishResultOnChain(
         electionId,
         candidateIds.map((id) => BigInt(counts[id] ?? 0)),
         auditBundleHash,
       );
+    }
+
+    // BE-02: Verifikasi hasil publikasi on-chain (jika fungsi pembacaan tersedia di kontrak) sebelum menandai FINALIZED
+    if (
+      !dto.skipOnChainPublish &&
+      typeof this.blockchainService.readOnChainPublishedResult === 'function'
+    ) {
+      const verifiedOnChain =
+        await this.blockchainService.readOnChainPublishedResult(electionId);
+      if (
+        verifiedOnChain?.published &&
+        verifiedOnChain.auditBundleHash.toLowerCase() !==
+          auditBundleHash.toLowerCase()
+      ) {
+        throw new ConflictException(
+          `Verifikasi pasca-publikasi gagal: auditBundleHash di ResultsRegistry (${verifiedOnChain.auditBundleHash}) tidak cocok dengan ${auditBundleHash}`,
+        );
+      }
     }
 
     // 7. Simpan ke tabel AuditBundle & perbarui status pemilihan ke FINALIZED
@@ -359,27 +431,46 @@ export class TallyService {
         toBlock: 'latest',
       });
 
-      return logs.map((log) => {
-        const nullifierStr = log.args.nullifier!.toString();
-        const rawHex = log.args.encryptedBallot as Hex;
-        const parsedBallot = JSON.parse(
-          hexToString(rawHex),
-        ) as BallotEnvelope;
+      const chainBallots = logs
+        .filter(
+          (log) =>
+            log.args.electionId === undefined ||
+            BigInt(log.args.electionId) === BigInt(electionId),
+        )
+        .map((log) => {
+          const nullifierStr = log.args.nullifier!.toString();
+          const rawHex = log.args.encryptedBallot as Hex;
+          const parsedBallot = JSON.parse(
+            hexToString(rawHex),
+          ) as BallotEnvelope;
 
-        return {
-          nullifier: nullifierStr,
-          ballot: parsedBallot,
-          message: log.args.message?.toString(),
-          txHash:
-            log.transactionHash ??
-            txHashByNullifier.get(nullifierStr) ??
-            null,
-          blockNumber:
-            log.blockNumber !== null && log.blockNumber !== undefined
-              ? Number(log.blockNumber)
-              : null,
-        };
-      });
+          return {
+            nullifier: nullifierStr,
+            ballot: parsedBallot,
+            message: log.args.message?.toString(),
+            txHash:
+              log.transactionHash ??
+              txHashByNullifier.get(nullifierStr) ??
+              null,
+            blockNumber:
+              log.blockNumber !== null && log.blockNumber !== undefined
+                ? Number(log.blockNumber)
+                : null,
+          };
+        });
+
+      // BE-02: Deteksi omisi — cek apakah ada log relayer berstatus CONFIRMED yang tidak ditemukan pada event VoteCast
+      const onChainNullifierSet = new Set(chainBallots.map((b) => b.nullifier));
+      const missingConfirmedLogs = relayerLogs.filter(
+        (l) => !onChainNullifierSet.has(l.nullifier),
+      );
+      if (missingConfirmedLogs.length > 0) {
+        this.logger.warn(
+          `Terdeteksi ${missingConfirmedLogs.length} log relayer CONFIRMED pada electionId=${electionId} yang tidak muncul di event VoteCast on-chain`,
+        );
+      }
+
+      return chainBallots;
     } catch (error) {
       this.logger.warn(
         `Gagal membaca log VoteCast dari RPC: ${

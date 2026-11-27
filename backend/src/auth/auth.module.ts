@@ -5,6 +5,7 @@ import { PassportModule } from '@nestjs/passport';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { JwtStrategy } from './strategies/jwt.strategy';
+import { resolveRequiredSecret } from '../common/config/security-config.util';
 
 @Module({
   imports: [
@@ -13,9 +14,9 @@ import { JwtStrategy } from './strategies/jwt.strategy';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
-        secret:
-          configService.get<string>('JWT_SECRET') ??
-          'zkvote-dev-jwt-secret-change-in-production',
+        secret: resolveRequiredSecret(configService, 'JWT_SECRET', {
+          minLength: 32,
+        }),
         signOptions: {
           expiresIn: (configService.get<string>('JWT_EXPIRES_IN') ??
             '15m') as JwtSignOptions['expiresIn'],

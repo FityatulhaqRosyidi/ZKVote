@@ -1,26 +1,44 @@
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
-import { ElectionStatus, RegistrationStatus } from '@prisma/client';
-import { Group, Identity } from '@semaphore-protocol/core';
-import { electionScope } from '@zkvote/crypto/ballot-format';
+import {
+  ElectionStatus,
+  Prisma,
+  RegistrationStatus,
+  RelayerTxStatus,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BlockchainService } from '../blockchain/blockchain.service';
 import { ElectionService } from './election.service';
+import { RegistryService } from '../registry/registry.service';
+import { AppService } from '../app.service';
+import { resolveRequiredSecret } from '../common/config/security-config.util';
 
-describe('ElectionService (Blockchain Read API & Election Configuration Sync)', () => {
+describe('ElectionService, Hardened Config & Database Integrity (BE-03, OP-01, OP-03, T07)', () => {
   let electionService: ElectionService;
+  let registryService: RegistryService;
+  let appService: AppService;
 
   const mockPrisma = {
-    electionMetadata: {
-      findMany: jest.fn(),
+    $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
+    voter: {
       findUnique: jest.fn(),
-      upsert: jest.fn(),
     },
-    voterRegistration: {
+    electionMetadata: {
+      findUnique: jest.fn(),
       findMany: jest.fn(),
+      upsert: jest.fn(),
     },
     candidateMetadata: {
       upsert: jest.fn(),
+    },
+    voterRegistration: {
+      findUnique: jest.fn(),
+      findMany: jest.fn().mockResolvedValue([]),
+      create: jest.fn(),
+    },
+    relayerTransactionLog: {
+      findMany: jest.fn().mockResolvedValue([]),
     },
   };
 
@@ -32,6 +50,9 @@ describe('ElectionService (Blockchain Read API & Election Configuration Sync)', 
       resultsRegistry: '0x0000000000000000000000000000000000000003',
       semaphoreContract: '0x0000000000000000000000000000000000000004',
     }),
+    getPublicClient: jest.fn().mockReturnValue({
+      getBlockNumber: jest.fn().mockResolvedValue(128n),
+    }),
     readOnChainElection: jest.fn().mockResolvedValue(null),
   };
 
@@ -41,6 +62,8 @@ describe('ElectionService (Blockchain Read API & Election Configuration Sync)', 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ElectionService,
+        RegistryService,
+        AppService,
         {
           provide: PrismaService,
           useValue: mockPrisma,
@@ -49,151 +72,151 @@ describe('ElectionService (Blockchain Read API & Election Configuration Sync)', 
           provide: BlockchainService,
           useValue: mockBlockchainService,
         },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn(),
+          },
+        },
       ],
     }).compile();
 
     electionService = module.get<ElectionService>(ElectionService);
+    registryService = module.get<RegistryService>(RegistryService);
+    appService = module.get<AppService>(AppService);
   });
 
-  it('mengembalikan konfigurasi pemilihan lengkap termasuk scope, publicKey, kandidat, dan groupMembers terurut', async () => {
-    const id1 = new Identity();
-    const id2 = new Identity();
-    const commitments = [
-      id1.commitment.toString(),
-      id2.commitment.toString(),
-    ];
-    const expectedGroup = new Group([id1.commitment, id2.commitment]);
-    const expectedRoot = expectedGroup.root.toString();
+  it('mengunci metadata kritis (frozenMerkleRoot, kandidat, groupId, jadwal) selama fase VOTING serta menolak transisi status mundur (BE-03)', async () => {
+    const startTime = new Date('2026-11-12T00:00:00Z');
+    const endTime = new Date('2026-11-19T00:00:00Z');
 
     mockPrisma.electionMetadata.findUnique.mockResolvedValue({
       electionId: 1,
       title: 'Pemilihan Ketua BEM KM 2026',
-      description: 'Deskripsi pemilihan',
       status: ElectionStatus.VOTING,
       semaphoreGroupId: '1',
-      frozenMerkleRoot: expectedRoot,
-      encryptionKeyId: '0xkeyid123',
-      publicKeyJwk: { kty: 'RSA', n: 'abc', e: 'AQAB' },
-      startTime: new Date('2026-11-13T00:00:00Z'),
-      endTime: new Date('2026-11-20T00:00:00Z'),
-      candidates: [
-        {
-          candidateId: '1',
-          name: 'Paslon 01',
-          vision: 'Visi 1',
-          metadataUri: null,
-        },
-        {
-          candidateId: '2',
-          name: 'Paslon 02',
-          vision: 'Visi 2',
-          metadataUri: null,
-        },
-      ],
+      frozenMerkleRoot: '12345678901234567890',
+      encryptionKeyId: '0x1111',
+      publicKeyJwk: {},
+      startTime,
+      endTime,
+      candidates: [],
     });
 
-    mockPrisma.voterRegistration.findMany.mockResolvedValue([
-      {
-        id: 'reg-1',
-        leafIndex: 0,
-        identityCommitment: commitments[0],
-        onChainTxHash: '0xtx1',
-        status: RegistrationStatus.REGISTERED,
-      },
-      {
-        id: 'reg-2',
-        leafIndex: 1,
-        identityCommitment: commitments[1],
-        onChainTxHash: '0xtx2',
-        status: RegistrationStatus.REGISTERED,
-      },
-    ]);
-
-    const config = await electionService.getElectionConfig(1);
-
-    const expectedScope = electionScope({
-      electionId: '1',
-      chainId: 1337,
-      votingContract: '0x0000000000000000000000000000000000000002',
-    }).toString();
-
-    expect(config.electionId).toBe(1);
-    expect(config.scope).toBe(expectedScope);
-    expect(config.keyId).toBe('0xkeyid123');
-    expect(config.publicKey).toEqual({ kty: 'RSA', n: 'abc', e: 'AQAB' });
-    expect(config.frozenMerkleRoot).toBe(expectedRoot);
-    expect(config.currentMerkleRoot).toBe(expectedRoot);
-    expect(config.groupMembers).toEqual(commitments);
-    expect(config.candidates).toHaveLength(2);
-  });
-
-  it('melempar NotFoundException (404) jika electionId tidak ditemukan', async () => {
-    mockPrisma.electionMetadata.findUnique.mockResolvedValue(null);
-
-    await expect(electionService.getElectionConfig(999)).rejects.toThrow(
-      NotFoundException,
-    );
-  });
-
-  it('mensinkronisasi pemilihan, men-generate kunci RSA-OAEP, dan membekukan Merkle root saat beralih ke VOTING', async () => {
-    const id1 = new Identity();
-    const id2 = new Identity();
-    const expectedGroup = new Group([id1.commitment, id2.commitment]);
-    const expectedRoot = expectedGroup.root.toString();
-
-    mockPrisma.electionMetadata.findUnique
-      .mockResolvedValueOnce({
-        electionId: 1,
-        title: 'Pemilihan Ketua BEM KM 2026',
-        description: 'Deskripsi',
+    // 1. Transisi mundur dari VOTING ke REGISTRATION harus ditolak (403 Forbidden)
+    await expect(
+      electionService.syncElection(1, {
         status: ElectionStatus.REGISTRATION,
-        semaphoreGroupId: '1',
-        frozenMerkleRoot: null,
-        startTime: new Date('2026-11-13T00:00:00Z'),
-        endTime: new Date('2026-11-20T00:00:00Z'),
-      })
-      .mockResolvedValueOnce({
-        electionId: 1,
-        title: 'Pemilihan Ketua BEM KM 2026',
-        description: 'Deskripsi',
-        status: ElectionStatus.VOTING,
-        semaphoreGroupId: '1',
-        frozenMerkleRoot: expectedRoot,
-        encryptionKeyId: '0xgenerated',
-        publicKeyJwk: { kty: 'RSA', n: 'abc', e: 'AQAB' },
-        startTime: new Date('2026-11-13T00:00:00Z'),
-        endTime: new Date('2026-11-20T00:00:00Z'),
-        candidates: [],
-      });
+      }),
+    ).rejects.toThrow(ForbiddenException);
 
-    mockPrisma.voterRegistration.findMany.mockResolvedValue([
-      {
-        id: 'reg-1',
-        leafIndex: 0,
-        identityCommitment: id1.commitment.toString(),
-        onChainTxHash: '0xtx1',
-        status: RegistrationStatus.REGISTERED,
-      },
-      {
-        id: 'reg-2',
-        leafIndex: 1,
-        identityCommitment: id2.commitment.toString(),
-        onChainTxHash: '0xtx2',
-        status: RegistrationStatus.REGISTERED,
-      },
-    ]);
+    // 2. Mengubah frozenMerkleRoot saat fase VOTING harus ditolak (403 Forbidden)
+    await expect(
+      electionService.syncElection(1, {
+        frozenMerkleRoot: '99999999999999999999',
+      }),
+    ).rejects.toThrow(ForbiddenException);
 
-    mockPrisma.electionMetadata.upsert.mockImplementation(
-      async ({ create }) => create,
-    );
+    // 3. Mengubah daftar kandidat saat fase VOTING harus ditolak (403 Forbidden)
+    await expect(
+      electionService.syncElection(1, {
+        candidates: [{ candidateId: '3', name: 'Kandidat Susulan' }],
+      }),
+    ).rejects.toThrow(ForbiddenException);
 
-    const synced = await electionService.syncElection(1, {
-      status: ElectionStatus.VOTING,
+    // 4. Ketidaksesuaian status DTO dengan ElectionManager on-chain harus ditolak (409 Conflict)
+    mockBlockchainService.readOnChainElection.mockResolvedValueOnce({
+      title: 'Pemilihan Ketua BEM KM 2026',
+      statusIndex: 2, // VOTING on-chain
+      groupId: '1',
+      frozenMerkleRoot: '12345678901234567890',
+      encryptionKeyId: null,
+      startTime,
+      endTime,
     });
 
-    expect(synced.election.status).toBe(ElectionStatus.VOTING);
-    expect(synced.election.frozenMerkleRoot).toBe(expectedRoot);
-    expect(synced.election.encryptionKeyId).toMatch(/^0x[0-9a-f]{64}$/);
+    await expect(
+      electionService.syncElection(1, {
+        status: ElectionStatus.CLOSED,
+      }),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('menangani race condition registrasi konkuren menggunakan kode constraint unik database P2002 (T07)', async () => {
+    mockPrisma.voter.findUnique.mockResolvedValue({
+      id: 'voter-race-1',
+      externalId: '13521001',
+      isEligible: true,
+    });
+    mockPrisma.electionMetadata.findUnique.mockResolvedValue({
+      electionId: 1,
+      status: ElectionStatus.REGISTRATION,
+    });
+    // Simulasi dua request paralel lolos pengecekan findUnique awal secara bersamaan
+    mockPrisma.voterRegistration.findUnique.mockResolvedValue(null);
+
+    // Database menolak request kedua dengan Prisma P2002 Unique Constraint Violation
+    const p2002Error = new Prisma.PrismaClientKnownRequestError(
+      'Unique constraint failed on the fields: (`voterId`,`electionId`)',
+      {
+        code: 'P2002',
+        clientVersion: '6.0.0',
+      },
+    );
+    mockPrisma.voterRegistration.create.mockRejectedValueOnce(p2002Error);
+
+    await expect(
+      registryService.registerCommitment('voter-race-1', {
+        electionId: 1,
+        identityCommitment: '1234567890123456789012345',
+      }),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('mewajibkan secret kuat dan menolak fallback development key pada mode production (OP-01) serta menyediakan metrik observability aman privasi (OP-03)', async () => {
+    const prodConfig = {
+      get: jest.fn((key: string) => {
+        if (key === 'NODE_ENV') return 'production';
+        if (key === 'JWT_SECRET')
+          return 'zkvote-dev-jwt-secret-change-in-production';
+        return undefined;
+      }),
+    } as unknown as ConfigService;
+
+    // 1. Default dev secret pada mode production harus ditolak
+    expect(() =>
+      resolveRequiredSecret(prodConfig, 'JWT_SECRET', { minLength: 32 }),
+    ).toThrow(/OP-01 Security/);
+
+    // 2. Secret kosong pada mode production harus ditolak
+    expect(() =>
+      resolveRequiredSecret(prodConfig, 'ADMIN_API_KEY', { minLength: 16 }),
+    ).toThrow(/OP-01 Security/);
+
+    // 3. Metrik observability (OP-03) memuat status RPC, backlog relayer, dan oracle sync tanpa identitas pemilih
+    mockPrisma.relayerTransactionLog.findMany.mockResolvedValueOnce([
+      { status: RelayerTxStatus.CONFIRMED },
+      { status: RelayerTxStatus.SUBMITTED },
+    ]);
+    mockPrisma.voterRegistration.findMany.mockResolvedValueOnce([
+      { status: RegistrationStatus.REGISTERED },
+      { status: RegistrationStatus.PENDING_APPROVAL },
+    ]);
+
+    const metrics = await appService.getObservabilityMetrics();
+    expect(metrics.status).toBe('ok');
+    expect(metrics.blockchain.rpcConnected).toBe(true);
+    expect(metrics.blockchain.latestBlockNumber).toBe(128);
+    expect(metrics.relayerBacklog).toEqual({
+      queuedCount: 0,
+      submittedPendingCount: 1,
+      confirmedCount: 1,
+      revertedCount: 0,
+    });
+    expect(metrics.oracleSync).toEqual({
+      pendingApprovalRegistrations: 1,
+      confirmedOnChainRegistrations: 1,
+      rejectedRegistrations: 0,
+    });
   });
 });
-

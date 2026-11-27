@@ -1,6 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { RegistrationStatus } from '@prisma/client';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { RegistrationStatus, RelayerTxStatus } from '@prisma/client';
+import { Hex } from 'viem';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  BlockchainService,
+  VOTING_CONTRACT_ABI,
+} from '../blockchain/blockchain.service';
 import {
   CanonicalAuditPayload,
   ExportedAuditBallot,
@@ -9,7 +14,10 @@ import {
 
 @Injectable()
 export class AuditService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly blockchainService?: BlockchainService,
+  ) {}
 
   /**
    * Mengembalikan paket audit lengkap untuk verifikasi independen oleh Auditor / Pemilih:
@@ -148,7 +156,12 @@ export class AuditService {
   }
 
   /**
-   * Verifikasi resi suara individu berdasarkan nullifier atau txHash.
+   * Verifikasi resi suara individu berdasarkan nullifier atau txHash (BE-04).
+   * Membedakan secara tegas antara:
+   * 1. Catatan log lokal relayer (`foundInLocalRelayerLog` & `relayerStatus`)
+   * 2. Konfirmasi receipt transaksi on-chain (`txReceiptConfirmed`)
+   * 3. Bukti event `VoteCast` dari `VotingContract` (`voteCastEventFound` & `independentChainVerified`)
+   * 4. Inklusi suara di dalam paket perhitungan akhir (`includedInTally` & `tallyValid`)
    */
   async verifyBallotReceipt(electionId: number, nullifierOrTxHash: string) {
     const query = nullifierOrTxHash.trim();
@@ -179,28 +192,164 @@ export class AuditService {
       (b) => b.nullifier === query || (b.txHash && b.txHash === query),
     );
 
-    if (!relayerLog && !matchedAuditBallot) {
+    // Verifikasi independen terhadap event VoteCast di blockchain (tanpa bergantung pada DB backend)
+    const onChainMatch = await this.findOnChainVoteCastEvent(
+      electionId,
+      query,
+      relayerLog?.nullifier ?? matchedAuditBallot?.nullifier,
+      relayerLog?.txHash ?? matchedAuditBallot?.txHash,
+    );
+
+    const foundInLocalRelayerLog = Boolean(relayerLog);
+    const relayerStatus = relayerLog?.status ?? null;
+    const voteCastEventFound = Boolean(onChainMatch);
+    const includedInTally = matchedAuditBallot !== undefined;
+
+    if (!foundInLocalRelayerLog && !includedInTally && !voteCastEventFound) {
       return {
         verified: false,
         electionId,
         query,
-        message: 'Resi suara (nullifier / txHash) tidak ditemukan pada pemilihan ini',
+        foundInLocalRelayerLog: false,
+        relayerStatus: null,
+        txReceiptConfirmed: false,
+        voteCastEventFound: false,
+        independentChainVerified: false,
+        includedInTally: false,
+        tallyValid: null,
+        message:
+          'Resi suara (nullifier / txHash) tidak ditemukan pada log relayer, event VoteCast on-chain, maupun paket audit pemilihan ini',
       };
     }
 
+    const resolvedTxHash =
+      onChainMatch?.txHash ??
+      matchedAuditBallot?.txHash ??
+      relayerLog?.txHash ??
+      null;
+
+    // Cek status transaksi jika hanya ditemukan di log relayer
+    const isRevertedOrUnconfirmedLocalOnly =
+      !voteCastEventFound &&
+      !includedInTally &&
+      relayerLog !== null &&
+      relayerLog.status !== RelayerTxStatus.CONFIRMED;
+
+    const txReceiptConfirmed =
+      voteCastEventFound ||
+      (relayerLog?.status === RelayerTxStatus.CONFIRMED &&
+        Boolean(resolvedTxHash)) ||
+      (includedInTally && Boolean(resolvedTxHash));
+
+    const verified =
+      !isRevertedOrUnconfirmedLocalOnly &&
+      relayerLog?.status !== RelayerTxStatus.REVERTED &&
+      (voteCastEventFound || txReceiptConfirmed || includedInTally);
+
     return {
-      verified: true,
+      verified,
       electionId,
-      nullifier: matchedAuditBallot?.nullifier ?? relayerLog?.nullifier ?? null,
+      nullifier:
+        onChainMatch?.nullifier ??
+        matchedAuditBallot?.nullifier ??
+        relayerLog?.nullifier ??
+        null,
       ballotHash:
-        matchedAuditBallot?.ballotHash ?? relayerLog?.ballotHash ?? null,
-      txHash: matchedAuditBallot?.txHash ?? relayerLog?.txHash ?? null,
-      relayerStatus: relayerLog?.status ?? null,
+        onChainMatch?.message ??
+        matchedAuditBallot?.ballotHash ??
+        relayerLog?.ballotHash ??
+        null,
+      txHash: resolvedTxHash,
+      blockNumber:
+        onChainMatch?.blockNumber ?? matchedAuditBallot?.blockNumber ?? null,
+      foundInLocalRelayerLog,
+      relayerStatus,
+      txReceiptConfirmed,
+      voteCastEventFound,
+      independentChainVerified: voteCastEventFound,
       confirmedAt: relayerLog?.confirmedAt ?? null,
-      includedInTally: matchedAuditBallot !== undefined,
+      includedInTally,
       tallyValid: matchedAuditBallot?.valid ?? null,
       auditBundleHash: election.auditBundle?.auditBundleHash ?? null,
     };
+  }
+
+  /**
+   * Mencari bukti event VoteCast langsung dari VotingContract di blockchain (BE-04).
+   * Memungkinkan verifikasi resi suara secara independen walaupun tabel relayerTransactionLog kosong.
+   */
+  private async findOnChainVoteCastEvent(
+    electionId: number,
+    query: string,
+    knownNullifier?: string | null,
+    knownTxHash?: string | null,
+  ): Promise<{
+    nullifier: string;
+    message: string | null;
+    txHash: string | null;
+    blockNumber: number | null;
+  } | null> {
+    if (!this.blockchainService) {
+      return null;
+    }
+
+    try {
+      const publicClient = this.blockchainService.getPublicClient();
+      if (!publicClient || typeof publicClient.getLogs !== 'function') {
+        return null;
+      }
+
+      const { votingContract } = this.blockchainService.getContractAddresses();
+      const logs = await publicClient.getLogs({
+        address: votingContract,
+        event: VOTING_CONTRACT_ABI[2],
+        args: {
+          electionId: BigInt(electionId),
+        },
+        fromBlock: 0n,
+        toBlock: 'latest',
+      });
+
+      if (!Array.isArray(logs)) {
+        return null;
+      }
+
+      for (const log of logs) {
+        if (
+          log.args?.electionId !== undefined &&
+          BigInt(log.args.electionId) !== BigInt(electionId)
+        ) {
+          continue;
+        }
+
+        const logNullifier = log.args?.nullifier?.toString() ?? '';
+        const logTxHash = (log.transactionHash as Hex | undefined) ?? null;
+
+        const matchesQuery =
+          logNullifier === query ||
+          (knownNullifier && logNullifier === knownNullifier) ||
+          (logTxHash &&
+            (logTxHash.toLowerCase() === query.toLowerCase() ||
+              (knownTxHash &&
+                logTxHash.toLowerCase() === knownTxHash.toLowerCase())));
+
+        if (matchesQuery) {
+          return {
+            nullifier: logNullifier,
+            message: log.args?.message?.toString() ?? null,
+            txHash: logTxHash,
+            blockNumber:
+              log.blockNumber !== null && log.blockNumber !== undefined
+                ? Number(log.blockNumber)
+                : null,
+          };
+        }
+      }
+
+      return null;
+    } catch {
+      return null;
+    }
   }
 }
 

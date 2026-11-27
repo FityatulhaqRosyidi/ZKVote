@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { timingSafeEqual } from 'node:crypto';
+import { resolveRequiredSecret } from '../config/security-config.util';
 
 @Injectable()
 export class OracleApiKeyGuard implements CanActivate {
@@ -22,9 +23,11 @@ export class OracleApiKeyGuard implements CanActivate {
       ? rawHeader[0]
       : rawHeader?.replace(/^Bearer\s+/i, '');
 
-    const expectedKey =
-      this.configService.get<string>('ORACLE_API_KEY') ??
-      'zkvote-oracle-secret-key';
+    const expectedKey = resolveRequiredSecret(
+      this.configService,
+      'ORACLE_API_KEY',
+      { minLength: 16 },
+    );
 
     if (!providedKey) {
       throw new UnauthorizedException('Oracle API key diperlukan');

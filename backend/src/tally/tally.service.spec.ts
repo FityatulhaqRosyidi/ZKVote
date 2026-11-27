@@ -1,6 +1,6 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
-import { ElectionStatus } from '@prisma/client';
+import { ElectionStatus, RelayerTxStatus } from '@prisma/client';
 import { hexlify } from 'ethers';
 import { stringToHex } from 'viem';
 import {
@@ -285,6 +285,171 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
     expect(receipt.verified).toBe(true);
     expect(receipt.includedInTally).toBe(true);
     expect(receipt.txHash).toBe('0xtx1002');
+  });
+
+  it('mencegah tally ulang pada pemilihan yang sudah FINALIZED dan memulihkan publikasi on-chain secara idempoten (BE-02 & BE-05)', async () => {
+    const { keyId, publicKey } = await ensureElectionKeyPair(1);
+
+    // 1. Jika pemilihan sudah FINALIZED, executeTally harus menolak dengan 409 Conflict
+    mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+      electionId: 1,
+      status: ElectionStatus.FINALIZED,
+      encryptionKeyId: keyId,
+      publicKeyJwk: publicKey,
+      candidates: [{ candidateId: '1', name: 'Paslon 01' }],
+      auditBundle: {
+        id: 'audit-1',
+        auditBundleHash: '0x' + '11'.repeat(32),
+        publishedTxHash: '0xpub1',
+      },
+    });
+
+    await expect(tallyService.executeTally(1)).rejects.toThrow(
+      ConflictException,
+    );
+
+    // 2. Pada mode production, injeksi dto.ballots dan skipOnChainPublish harus ditolak (403 Forbidden)
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+        electionId: 1,
+        status: ElectionStatus.CLOSED,
+        encryptionKeyId: keyId,
+        publicKeyJwk: publicKey,
+        candidates: [{ candidateId: '1', name: 'Paslon 01' }],
+        auditBundle: null,
+      });
+
+      await expect(
+        tallyService.executeTally(1, { skipOnChainPublish: true }),
+      ).rejects.toThrow(ForbiddenException);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+  });
+
+  it('mendeteksi skenario audit adversarial: receipt palsu, transaksi QUEUED/REVERTED, verifikasi chain independen tanpa DB log, dan modifikasi hasil (BE-04 & T09)', async () => {
+    const { keyId, publicKey } = await ensureElectionKeyPair(1);
+    const validBallot = await createEncryptedTestBallot(
+      '1',
+      '1',
+      publicKey,
+      keyId,
+    );
+    const validMsgHash = ballotMessage(validBallot).toString();
+
+    mockPrisma.electionMetadata.findUnique.mockResolvedValue({
+      electionId: 1,
+      title: 'Pemilihan Ketua BEM KM 2026',
+      status: ElectionStatus.VOTING,
+      semaphoreGroupId: '1',
+      frozenMerkleRoot: '123456789',
+      encryptionKeyId: keyId,
+      publicKeyJwk: publicKey,
+      candidates: [{ candidateId: '1', name: 'Paslon 01', vision: 'Visi 1' }],
+      auditBundle: null,
+    });
+
+    // 1. Receipt palsu yang tidak ada di DB maupun on-chain -> verified: false
+    mockPrisma.relayerTransactionLog.findFirst.mockResolvedValueOnce(null);
+    mockPublicClient.getLogs.mockResolvedValueOnce([]);
+    const fakeReceipt = await auditService.verifyBallotReceipt(
+      1,
+      '999999999999',
+    );
+    expect(fakeReceipt.verified).toBe(false);
+    expect(fakeReceipt.voteCastEventFound).toBe(false);
+
+    // 2. Transaksi yang masih QUEUED atau REVERTED di log relayer lokal tanpa bukti VoteCast on-chain -> verified: false!
+    mockPrisma.relayerTransactionLog.findFirst.mockResolvedValueOnce({
+      electionId: 1,
+      nullifier: '777001',
+      ballotHash: validMsgHash,
+      txHash: null,
+      status: RelayerTxStatus.QUEUED,
+      confirmedAt: null,
+    });
+    mockPublicClient.getLogs.mockResolvedValueOnce([]);
+    const queuedReceipt = await auditService.verifyBallotReceipt(1, '777001');
+    expect(queuedReceipt.foundInLocalRelayerLog).toBe(true);
+    expect(queuedReceipt.relayerStatus).toBe(RelayerTxStatus.QUEUED);
+    expect(queuedReceipt.verified).toBe(false);
+
+    mockPrisma.relayerTransactionLog.findFirst.mockResolvedValueOnce({
+      electionId: 1,
+      nullifier: '777002',
+      ballotHash: validMsgHash,
+      txHash: '0xrevertedtx',
+      status: RelayerTxStatus.REVERTED,
+      confirmedAt: null,
+    });
+    mockPublicClient.getLogs.mockResolvedValueOnce([]);
+    const revertedReceipt = await auditService.verifyBallotReceipt(1, '777002');
+    expect(revertedReceipt.foundInLocalRelayerLog).toBe(true);
+    expect(revertedReceipt.relayerStatus).toBe(RelayerTxStatus.REVERTED);
+    expect(revertedReceipt.verified).toBe(false);
+
+    // 3. Verifikasi independen langsung dari event VoteCast on-chain walaupun log DB relayer kosong -> verified: true
+    mockPrisma.relayerTransactionLog.findFirst.mockResolvedValueOnce(null);
+    mockPublicClient.getLogs.mockResolvedValueOnce([
+      {
+        args: {
+          electionId: 1n,
+          nullifier: 888001n,
+          encryptedBallot: stringToHex(JSON.stringify(validBallot)),
+          message: BigInt(validMsgHash),
+        },
+        transactionHash: '0xchainonlytx',
+        blockNumber: 42n,
+      },
+    ]);
+    const chainIndependentReceipt = await auditService.verifyBallotReceipt(
+      1,
+      '888001',
+    );
+    expect(chainIndependentReceipt.verified).toBe(true);
+    expect(chainIndependentReceipt.foundInLocalRelayerLog).toBe(false);
+    expect(chainIndependentReceipt.voteCastEventFound).toBe(true);
+    expect(chainIndependentReceipt.independentChainVerified).toBe(true);
+    expect(chainIndependentReceipt.txHash).toBe('0xchainonlytx');
+    expect(chainIndependentReceipt.blockNumber).toBe(42);
+
+    // 4. Deteksi manipulasi hasil pada AuditBundle (integrityVerified: false)
+    mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+      electionId: 1,
+      title: 'Pemilihan Ketua BEM KM 2026',
+      status: ElectionStatus.FINALIZED,
+      semaphoreGroupId: '1',
+      frozenMerkleRoot: '123456789',
+      encryptionKeyId: keyId,
+      publicKeyJwk: publicKey,
+      candidates: [{ candidateId: '1', name: 'Paslon 01', vision: 'Visi 1' }],
+      auditBundle: {
+        id: 'audit-tampered',
+        auditBundleHash:
+          '0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
+        totalBallots: 1,
+        validBallots: 1,
+        invalidBallots: 0,
+        resultsJson: { '1': 999 }, // Hasil dimanipulasi di DB!
+        exportedBallots: [
+          {
+            nullifier: '888001',
+            ballotHash: validMsgHash,
+            txHash: '0xchainonlytx',
+            blockNumber: 42,
+            encryptedBallot: validBallot,
+            valid: true,
+          },
+        ],
+        publishedTxHash: '0xpubtx',
+        createdAt: new Date(),
+      },
+    });
+
+    const tamperedAuditPkg = await auditService.getAuditPackage(1);
+    expect(tamperedAuditPkg.auditBundle?.integrityVerified).toBe(false);
   });
 });
 

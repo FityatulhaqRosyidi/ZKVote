@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { timingSafeEqual } from 'node:crypto';
+import { resolveRequiredSecret } from '../config/security-config.util';
 
 @Injectable()
 export class AdminGuard implements CanActivate {
@@ -19,9 +20,11 @@ export class AdminGuard implements CanActivate {
     const rawHeader = request.headers['x-admin-api-key'];
     const providedKey = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
 
-    const expectedKey =
-      this.configService.get<string>('ADMIN_API_KEY') ??
-      'zkvote-admin-secret-key';
+    const expectedKey = resolveRequiredSecret(
+      this.configService,
+      'ADMIN_API_KEY',
+      { minLength: 16 },
+    );
 
     if (!providedKey) {
       throw new UnauthorizedException('Admin API key diperlukan');
