@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -15,9 +16,14 @@ import {
   keccak256,
   verifyMessage,
 } from 'ethers';
+import { Hex } from 'viem';
 import { SNARK_FIELD } from '@zkvote/crypto/ballot-format';
 import { PrismaService } from '../prisma/prisma.service';
-import { resolveRequiredSecret } from '../common/config/security-config.util';
+import { BlockchainService } from '../blockchain/blockchain.service';
+import {
+  isProductionEnv,
+  resolveRequiredSecret,
+} from '../common/config/security-config.util';
 import { RegisterCommitmentDto } from './dto/register-commitment.dto';
 import {
   OracleConfirmationItemDto,
@@ -27,6 +33,7 @@ import {
 export interface EligibilityCommitmentItem {
   registrationId: string;
   identityCommitment: string;
+  externalId?: string;
 }
 
 export interface SignedEligibilitySnapshot {
@@ -119,6 +126,7 @@ export class RegistryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
+    @Optional() private readonly blockchainService?: BlockchainService,
   ) { }
 
   /**
@@ -318,6 +326,13 @@ export class RegistryService {
         electionId,
         status: RegistrationStatus.PENDING_APPROVAL,
       },
+      include: {
+        voter: {
+          select: {
+            externalId: true,
+          },
+        },
+      },
       orderBy: {
         registeredAt: 'asc',
       },
@@ -339,6 +354,7 @@ export class RegistryService {
       (reg) => ({
         registrationId: reg.id,
         identityCommitment: reg.identityCommitment,
+        ...(reg.voter?.externalId ? { externalId: reg.voter.externalId } : {}),
       }),
     );
 
@@ -452,6 +468,12 @@ export class RegistryService {
         },
       });
 
+      if (targetSnapshot === null) {
+        throw new NotFoundException(
+          `Snapshot version=${dto.snapshotVersion} untuk electionId=${dto.electionId} tidak ditemukan`,
+        );
+      }
+
       if (
         targetSnapshot &&
         targetSnapshot.version === dto.snapshotVersion &&
@@ -552,6 +574,18 @@ export class RegistryService {
         );
       }
 
+      // OR-05: Verifikasi receipt transaksi on-chain apabila VERIFY_ORACLE_TX_RECEIPT aktif atau mode production
+      const shouldVerifyReceipt =
+        this.configService.get<string>('VERIFY_ORACLE_TX_RECEIPT') === 'true' ||
+        isProductionEnv(this.configService);
+
+      if (shouldVerifyReceipt && this.blockchainService) {
+        await this.verifyOnChainRegistrationReceipt(
+          trimmedTxHash,
+          normalizedCommitment,
+        );
+      }
+
       const updated = await this.prisma.voterRegistration.update({
         where: { id: registration.id },
         data: {
@@ -590,6 +624,53 @@ export class RegistryService {
       confirmedCount: updatedRecords.length,
       confirmations: updatedRecords,
     };
+  }
+
+  /**
+   * Memverifikasi receipt transaksi addMember on-chain untuk callback Oracle (OR-05).
+   */
+  private async verifyOnChainRegistrationReceipt(
+    txHash: string,
+    identityCommitment: string,
+  ): Promise<void> {
+    if (!this.blockchainService) {
+      return;
+    }
+
+    const publicClient = this.blockchainService.getPublicClient() as unknown as {
+      getTransactionReceipt?: (args: { hash: Hex }) => Promise<{
+        status: 'success' | 'reverted';
+      }>;
+    };
+
+    if (typeof publicClient?.getTransactionReceipt !== 'function') {
+      return;
+    }
+
+    if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw new BadRequestException(
+        `Format txHash on-chain tidak valid (${txHash}) untuk identityCommitment=${identityCommitment}`,
+      );
+    }
+
+    let receipt: { status: 'success' | 'reverted' };
+    try {
+      receipt = await publicClient.getTransactionReceipt({
+        hash: txHash as Hex,
+      });
+    } catch (error) {
+      throw new BadRequestException(
+        `Receipt transaksi on-chain (${txHash}) tidak ditemukan atau gagal diverifikasi: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    if (receipt.status !== 'success') {
+      throw new ConflictException(
+        `Transaksi registrasi on-chain (${txHash}) berstatus ${receipt.status} untuk identityCommitment=${identityCommitment}`,
+      );
+    }
   }
 }
 

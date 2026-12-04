@@ -228,23 +228,26 @@ export class AuditService {
       relayerLog?.txHash ??
       null;
 
-    // Cek status transaksi jika hanya ditemukan di log relayer
-    const isRevertedOrUnconfirmedLocalOnly =
-      !voteCastEventFound &&
-      !includedInTally &&
-      relayerLog !== null &&
-      relayerLog.status !== RelayerTxStatus.CONFIRMED;
+    // BE-04: Verifikasi receipt transaksi langsung ke node RPC jika txHash diketahui
+    const onChainReceiptStatus = resolvedTxHash
+      ? await this.checkOnChainTxReceipt(resolvedTxHash)
+      : null;
 
+    const localLogConfirmed = relayerLog?.status === RelayerTxStatus.CONFIRMED;
     const txReceiptConfirmed =
-      voteCastEventFound ||
-      (relayerLog?.status === RelayerTxStatus.CONFIRMED &&
-        Boolean(resolvedTxHash)) ||
-      (includedInTally && Boolean(resolvedTxHash));
+      voteCastEventFound || onChainReceiptStatus === 'success';
 
+    const isReverted =
+      onChainReceiptStatus === 'reverted' ||
+      relayerLog?.status === RelayerTxStatus.REVERTED;
+
+    // BE-04: Log relayer lokal saja (tanpa bukti VoteCast, receipt sukses on-chain,
+    // atau inklusi pada AuditBundle) TIDAK boleh dianggap verified: true.
     const verified =
-      !isRevertedOrUnconfirmedLocalOnly &&
-      relayerLog?.status !== RelayerTxStatus.REVERTED &&
-      (voteCastEventFound || txReceiptConfirmed || includedInTally);
+      !isReverted &&
+      (voteCastEventFound ||
+        txReceiptConfirmed ||
+        (includedInTally && Boolean(resolvedTxHash)));
 
     return {
       verified,
@@ -263,15 +266,45 @@ export class AuditService {
       blockNumber:
         onChainMatch?.blockNumber ?? matchedAuditBallot?.blockNumber ?? null,
       foundInLocalRelayerLog,
+      localLogConfirmed,
       relayerStatus,
       txReceiptConfirmed,
+      onChainReceiptStatus,
       voteCastEventFound,
-      independentChainVerified: voteCastEventFound,
+      independentChainVerified: voteCastEventFound || onChainReceiptStatus === 'success',
       confirmedAt: relayerLog?.confirmedAt ?? null,
       includedInTally,
       tallyValid: matchedAuditBallot?.valid ?? null,
       auditBundleHash: election.auditBundle?.auditBundleHash ?? null,
     };
+  }
+
+  /**
+   * Mengecek status receipt transaksi langsung ke node RPC Besu (BE-04).
+   */
+  private async checkOnChainTxReceipt(
+    txHash: string,
+  ): Promise<'success' | 'reverted' | null> {
+    if (!this.blockchainService || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      return null;
+    }
+
+    try {
+      const publicClient = this.blockchainService.getPublicClient() as unknown as {
+        getTransactionReceipt?: (args: { hash: Hex }) => Promise<{
+          status: 'success' | 'reverted';
+        }>;
+      };
+      if (typeof publicClient?.getTransactionReceipt !== 'function') {
+        return null;
+      }
+      const receipt = await publicClient.getTransactionReceipt({
+        hash: txHash as Hex,
+      });
+      return receipt?.status ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /**

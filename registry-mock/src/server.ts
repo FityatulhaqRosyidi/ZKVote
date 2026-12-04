@@ -120,6 +120,7 @@ export function computeDptMerkleDigest(
 export interface RegistryMockServerOptions {
   voters?: ExternalDptVoterRecord[];
   secret?: string;
+  apiKey?: string;
 }
 
 export interface RegistryMockResponse {
@@ -134,6 +135,7 @@ export function handleRegistryMockRequest(
   req: {
     method: string;
     url: string;
+    headers?: Record<string, string | string[] | undefined>;
     body?: Record<string, unknown>;
   },
   options: RegistryMockServerOptions = {},
@@ -143,6 +145,8 @@ export function handleRegistryMockRequest(
     voters.map((v) => [v.externalId, v]),
   );
   const secret = options.secret ?? DEFAULT_MOCK_SECRET;
+  const requiredApiKey =
+    options.apiKey ?? process.env.EXTERNAL_REGISTRY_API_KEY?.trim() ?? '';
 
   const method = req.method.toUpperCase();
   const parsedUrl = new URL(req.url, 'http://127.0.0.1');
@@ -159,6 +163,24 @@ export function handleRegistryMockRequest(
         dptDigest: computeDptMerkleDigest(voters),
       },
     };
+  }
+
+  // OP-01: Batasi akses endpoint /api/* menggunakan header x-api-key jika dikonfigurasi
+  if (requiredApiKey && pathname.startsWith('/api/')) {
+    const rawHeader =
+      req.headers?.['x-api-key'] ?? req.headers?.['X-Api-Key'];
+    const providedKey = Array.isArray(rawHeader)
+      ? rawHeader[0]?.trim()
+      : rawHeader?.trim();
+    if (!providedKey || providedKey !== requiredApiKey) {
+      return {
+        statusCode: 401,
+        body: {
+          error: 'UNAUTHORIZED',
+          message: 'API key DPT eksternal tidak valid atau tidak disertakan',
+        },
+      };
+    }
   }
 
   if (method === 'GET' && pathname === '/api/dpt/voters') {
@@ -304,10 +326,28 @@ export function createRegistryMockFetch(
       parsedBody = JSON.parse(init.body) as Record<string, unknown>;
     }
 
+    const normalizedHeaders: Record<string, string | undefined> = {};
+    if (init?.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((value, key) => {
+          normalizedHeaders[key.toLowerCase()] = value;
+        });
+      } else if (Array.isArray(init.headers)) {
+        for (const [key, value] of init.headers) {
+          normalizedHeaders[key.toLowerCase()] = value;
+        }
+      } else {
+        for (const [key, value] of Object.entries(init.headers)) {
+          normalizedHeaders[key.toLowerCase()] = value;
+        }
+      }
+    }
+
     const response = handleRegistryMockRequest(
       {
         method,
         url: urlStr,
+        headers: normalizedHeaders,
         body: parsedBody,
       },
       options,
@@ -366,6 +406,7 @@ export function createRegistryMockServer(
         {
           method: req.method ?? 'GET',
           url: req.url ?? '/',
+          headers: req.headers,
           body,
         },
         options,
@@ -382,6 +423,12 @@ export function createRegistryMockServer(
 }
 
 if (require.main === module) {
+  const isProd = (process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
+  if (isProd && process.env.ALLOW_REGISTRY_MOCK_IN_PROD !== 'true') {
+    throw new Error(
+      '[OP-01 Security] registry-mock dilarang dijalankan pada mode production tanpa ALLOW_REGISTRY_MOCK_IN_PROD=true',
+    );
+  }
   const port = Number(process.env.PORT ?? 3002);
   const server = createRegistryMockServer();
   server.listen(port, '127.0.0.1', () => {

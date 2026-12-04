@@ -1,4 +1,8 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ElectionStatus, RelayerTxStatus } from '@prisma/client';
 import { hexlify } from 'ethers';
@@ -70,6 +74,7 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
 
   const mockPublicClient = {
     getLogs: jest.fn(),
+    getTransactionReceipt: jest.fn(),
     waitForTransactionReceipt: jest.fn().mockResolvedValue({
       status: 'success',
       blockNumber: 88n,
@@ -450,6 +455,102 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
 
     const tamperedAuditPkg = await auditService.getAuditPackage(1);
     expect(tamperedAuditPkg.auditBundle?.integrityVerified).toBe(false);
+  });
+
+  it('memvalidasi rentang blok (fromBlock/toBlock) pada executeTally (BE-02) dan menolak verified:true jika hanya ada log relayer lokal tanpa bukti on-chain (BE-04)', async () => {
+    const { keyId, publicKey } = await ensureElectionKeyPair(1);
+    const txHash64 = '0x' + 'aa'.repeat(32);
+
+    // 1. BE-02: fromBlock > toBlock harus ditolak (400 BadRequestException)
+    mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+      electionId: 1,
+      status: ElectionStatus.CLOSED,
+      encryptionKeyId: keyId,
+      publicKeyJwk: publicKey,
+      candidates: [{ candidateId: '1', name: 'Paslon 01' }],
+      auditBundle: null,
+    });
+    await expect(
+      tallyService.executeTally(1, { fromBlock: 100, toBlock: 50 }),
+    ).rejects.toThrow(BadRequestException);
+
+    // 2. BE-02: fromBlock & toBlock diteruskan ke publicClient.getLogs
+    mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+      electionId: 1,
+      status: ElectionStatus.CLOSED,
+      encryptionKeyId: keyId,
+      publicKeyJwk: publicKey,
+      candidates: [{ candidateId: '1', name: 'Paslon 01' }],
+      auditBundle: null,
+    });
+    mockPublicClient.getLogs.mockResolvedValueOnce([]);
+    mockPrisma.auditBundle.upsert.mockResolvedValueOnce({
+      id: 'audit-bounded',
+      auditBundleHash: '0x' + '00'.repeat(32),
+    });
+
+    await tallyService.executeTally(1, {
+      fromBlock: 10,
+      toBlock: 50,
+      skipOnChainPublish: true,
+    });
+    expect(mockPublicClient.getLogs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fromBlock: 10n,
+        toBlock: 50n,
+      }),
+    );
+
+    // 3. BE-04: Log relayer CONFIRMED di DB lokal tanpa event VoteCast, tanpa receipt sukses on-chain, dan tanpa tally -> verified: false!
+    mockPrisma.electionMetadata.findUnique.mockResolvedValue({
+      electionId: 1,
+      status: ElectionStatus.VOTING,
+      auditBundle: null,
+    });
+    mockPrisma.relayerTransactionLog.findFirst.mockResolvedValueOnce({
+      electionId: 1,
+      nullifier: '555001',
+      ballotHash: '12345',
+      txHash: txHash64,
+      status: RelayerTxStatus.CONFIRMED,
+      confirmedAt: new Date(),
+    });
+    mockPublicClient.getLogs.mockResolvedValueOnce([]);
+    mockPublicClient.getTransactionReceipt.mockRejectedValueOnce(
+      new Error('Receipt not found'),
+    );
+
+    const localOnlyReceipt = await auditService.verifyBallotReceipt(
+      1,
+      '555001',
+    );
+    expect(localOnlyReceipt.foundInLocalRelayerLog).toBe(true);
+    expect(localOnlyReceipt.localLogConfirmed).toBe(true);
+    expect(localOnlyReceipt.txReceiptConfirmed).toBe(false);
+    expect(localOnlyReceipt.voteCastEventFound).toBe(false);
+    expect(localOnlyReceipt.verified).toBe(false);
+
+    // 4. BE-04: Jika receipt on-chain dikonfirmasi sukses -> txReceiptConfirmed: true & verified: true
+    mockPrisma.relayerTransactionLog.findFirst.mockResolvedValueOnce({
+      electionId: 1,
+      nullifier: '555002',
+      ballotHash: '12345',
+      txHash: txHash64,
+      status: RelayerTxStatus.CONFIRMED,
+      confirmedAt: new Date(),
+    });
+    mockPublicClient.getLogs.mockResolvedValueOnce([]);
+    mockPublicClient.getTransactionReceipt.mockResolvedValueOnce({
+      status: 'success',
+    });
+
+    const receiptConfirmed = await auditService.verifyBallotReceipt(
+      1,
+      '555002',
+    );
+    expect(receiptConfirmed.txReceiptConfirmed).toBe(true);
+    expect(receiptConfirmed.independentChainVerified).toBe(true);
+    expect(receiptConfirmed.verified).toBe(true);
   });
 });
 

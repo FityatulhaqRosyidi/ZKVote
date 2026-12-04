@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -342,6 +343,57 @@ describe('RegistryService (Voter Commitment Registration & Oracle Snapshot)', ()
           ],
         }),
       ).rejects.toThrow(ForbiddenException);
+
+      // 4. Snapshot version yang tidak ditemukan di database -> ditolak (404 NotFoundException)
+      mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+        electionId: 1,
+        status: ElectionStatus.REGISTRATION,
+      });
+      mockPrisma.eligibilitySnapshot.findFirst.mockResolvedValueOnce(null);
+      await expect(
+        registryService.confirmOnChainRegistrations({
+          electionId: 1,
+          snapshotVersion: 999,
+          confirmations: [
+            {
+              registrationId: 'reg-1',
+              identityCommitment: validCommitment,
+              txHash: '0xabc123',
+              leafIndex: 0,
+            },
+          ],
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('menyertakan externalId pemilih pada SignedEligibilitySnapshot untuk verifikasi DPT eksternal (OR-01)', async () => {
+      mockPrisma.electionMetadata.findUnique.mockResolvedValueOnce({
+        electionId: 1,
+        semaphoreGroupId: '1',
+      });
+      mockPrisma.voterRegistration.findMany.mockResolvedValueOnce([
+        {
+          id: 'reg-ext-1',
+          identityCommitment: validCommitment,
+          voter: { externalId: '13521001' },
+        },
+      ]);
+      mockPrisma.eligibilitySnapshot.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.eligibilitySnapshot.create.mockResolvedValueOnce({
+        id: 'snap-ext-1',
+      });
+
+      const snapshot =
+        await registryService.createSignedEligibilitySnapshot(1);
+
+      expect(snapshot.commitments).toEqual([
+        {
+          registrationId: 'reg-ext-1',
+          identityCommitment: validCommitment,
+          externalId: '13521001',
+        },
+      ]);
+      expect(verifySnapshotSignature(snapshot)).toBe(snapshot.signerAddress);
     });
   });
 });

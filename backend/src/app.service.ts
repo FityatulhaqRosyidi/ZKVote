@@ -39,15 +39,51 @@ export class AppService {
 
     let rpcConnected = false;
     let latestBlockNumber: number | null = null;
+    let peerCount: number | null = null;
+    let validatorCount: number | null = null;
+    let quorumHealthy: boolean | null = null;
+
     if (this.blockchainService) {
       try {
         const publicClient = this.blockchainService.getPublicClient() as unknown as {
           getBlockNumber?: () => Promise<bigint>;
+          request?: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
         };
         if (typeof publicClient?.getBlockNumber === 'function') {
           const blockNum = await publicClient.getBlockNumber();
           latestBlockNumber = Number(blockNum);
           rpcConnected = true;
+        }
+        if (rpcConnected && typeof publicClient?.request === 'function') {
+          try {
+            const rawPeers = await publicClient.request({
+              method: 'net_peerCount',
+              params: [],
+            });
+            if (typeof rawPeers === 'string' && /^0x[0-9a-fA-F]+$/.test(rawPeers)) {
+              peerCount = Number.parseInt(rawPeers, 16);
+            }
+          } catch {
+            // Node mungkin tidak mengekspos net_peerCount
+          }
+
+          try {
+            const validators = await publicClient.request({
+              method: 'qbft_getValidatorsByBlockNumber',
+              params: ['latest'],
+            });
+            if (Array.isArray(validators)) {
+              validatorCount = validators.length;
+              // QBFT membutuhkan minimal ceil(2n/3) validator aktif; peerCount + 1 >= ceil(2n/3)
+              const requiredQuorum = Math.ceil((2 * validatorCount) / 3);
+              quorumHealthy =
+                peerCount !== null
+                  ? peerCount + 1 >= requiredQuorum
+                  : validatorCount > 0;
+            }
+          } catch {
+            // Node non-QBFT (mis. Hardhat) tidak mendukung qbft_getValidatorsByBlockNumber
+          }
         }
       } catch {
         rpcConnected = false;
@@ -102,6 +138,9 @@ export class AppService {
         chainId: this.blockchainService?.getChainId() ?? null,
         rpcConnected,
         latestBlockNumber,
+        peerCount,
+        validatorCount,
+        quorumHealthy,
         contracts: this.blockchainService?.getContractAddresses() ?? null,
       },
       relayerBacklog: relayerMetrics,

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -420,6 +421,21 @@ export class TallyService {
       relayerLogs.map((l) => [l.nullifier, l.txHash]),
     );
 
+    if (
+      dto.fromBlock !== undefined &&
+      dto.toBlock !== undefined &&
+      dto.fromBlock > dto.toBlock
+    ) {
+      throw new BadRequestException(
+        `Rentang blok tidak valid: fromBlock (${dto.fromBlock}) tidak boleh lebih besar dari toBlock (${dto.toBlock})`,
+      );
+    }
+
+    const fromBlock: bigint =
+      dto.fromBlock !== undefined ? BigInt(dto.fromBlock) : 0n;
+    const toBlock: bigint | 'latest' =
+      dto.toBlock !== undefined ? BigInt(dto.toBlock) : 'latest';
+
     try {
       const logs = await publicClient.getLogs({
         address: votingContract,
@@ -427,8 +443,8 @@ export class TallyService {
         args: {
           electionId: BigInt(electionId),
         },
-        fromBlock: 0n,
-        toBlock: 'latest',
+        fromBlock,
+        toBlock,
       });
 
       const chainBallots = logs

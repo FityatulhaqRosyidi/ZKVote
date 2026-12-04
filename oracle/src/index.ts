@@ -28,6 +28,10 @@ import {
   sortAndValidateIndexedMembers,
 } from './sync/root-reconciler';
 import { EligibilitySyncWorker } from './sync/sync-worker';
+import {
+  buildOracleMetricsSnapshot,
+  createOracleHealthServer,
+} from './health/health-server';
 
 export {
   env,
@@ -53,6 +57,8 @@ export {
   computeLocalSemaphoreTree,
   sortAndValidateIndexedMembers,
   EligibilitySyncWorker,
+  buildOracleMetricsSnapshot,
+  createOracleHealthServer,
 };
 
 if (require.main === module) {
@@ -69,6 +75,8 @@ if (require.main === module) {
   const registryClient = new VoterRegistryClient({ config });
   const externalSourceClient = new ExternalEligibilitySourceClient(
     config.EXTERNAL_REGISTRY_URL,
+    fetch,
+    { apiKey: config.EXTERNAL_REGISTRY_API_KEY },
   );
   const reconciler = new MerkleRootReconciler(blockchainClient);
 
@@ -108,10 +116,36 @@ if (require.main === module) {
     }),
   );
 
+  const healthServer =
+    config.ORACLE_HEALTH_PORT > 0
+      ? createOracleHealthServer({
+          worker,
+          stateStore,
+          chainId: config.CHAIN_ID,
+          oracleAddress: blockchainClient.getOracleAddress(),
+        })
+      : null;
+
+  if (healthServer) {
+    healthServer.listen(config.ORACLE_HEALTH_PORT, '127.0.0.1', () => {
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          service: 'zkvote-eligibility-oracle',
+          msg: 'Oracle health/metrics server listening',
+          url: `http://127.0.0.1:${config.ORACLE_HEALTH_PORT}/health`,
+        }),
+      );
+    });
+  }
+
   worker.start();
 
   const shutdown = () => {
     worker.stop();
+    if (healthServer) {
+      healthServer.close();
+    }
     process.exit(0);
   };
   process.on('SIGINT', shutdown);
