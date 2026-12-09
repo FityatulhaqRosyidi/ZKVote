@@ -4,6 +4,7 @@ import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthenticatedVoter } from '../../common/decorators/current-voter.decorator';
+import { resolveRequiredSecret } from '../../common/config/security-config.util';
 
 export interface JwtPayload {
   sub: string;
@@ -22,9 +23,9 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey:
-        configService.get<string>('JWT_SECRET') ??
-        'zkvote-dev-jwt-secret-change-in-production',
+      secretOrKey: resolveRequiredSecret(configService, 'JWT_SECRET', {
+        minLength: 32,
+      }),
     });
   }
 

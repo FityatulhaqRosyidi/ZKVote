@@ -8,8 +8,17 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
   app.use(helmet());
+
+  const isProd = (process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
+  const rawCorsOrigin = process.env.CORS_ORIGIN?.trim();
+  if (isProd && (!rawCorsOrigin || rawCorsOrigin === '*')) {
+    throw new Error(
+      '[OP-01 Security] CORS_ORIGIN wajib ditetapkan secara eksplisit (bukan wildcard *) pada mode production',
+    );
+  }
+
   app.enableCors({
-    origin: process.env.CORS_ORIGIN?.split(',') ?? '*',
+    origin: rawCorsOrigin ? rawCorsOrigin.split(',').map((o) => o.trim()) : '*',
     credentials: true,
   });
 

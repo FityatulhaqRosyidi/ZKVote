@@ -22,10 +22,16 @@ export interface ExternalDptHealthResponse {
 export class ExternalEligibilitySourceClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
+  private readonly apiKey?: string;
 
-  constructor(baseUrl: string, fetchFn: typeof fetch = fetch) {
+  constructor(
+    baseUrl: string,
+    fetchFn: typeof fetch = fetch,
+    options: { apiKey?: string } = {},
+  ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.fetchFn = fetchFn;
+    this.apiKey = options.apiKey?.trim() || undefined;
   }
 
   async checkHealth(): Promise<ExternalDptHealthResponse> {
@@ -43,13 +49,18 @@ export class ExternalEligibilitySourceClient {
     electionId: number;
     identityCommitment?: string;
   }): Promise<ExternalEligibilityVerificationResult> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (this.apiKey) {
+      headers['x-api-key'] = this.apiKey;
+    }
+
     const response = await this.fetchFn(
       `${this.baseUrl}/api/dpt/verify-eligibility`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers,
         body: JSON.stringify(params),
       },
     );

@@ -12,5 +12,14 @@ export class AppController {
   async getHealth() {
     return this.appService.getHealth();
   }
+
+  @Get('metrics')
+  @ApiOperation({
+    summary:
+      'Observability metrics untuk RPC, backlog relayer, dan sinkronisasi oracle (tanpa data identitas pemilih)',
+  })
+  async getObservabilityMetrics() {
+    return this.appService.getObservabilityMetrics();
+  }
 }
 

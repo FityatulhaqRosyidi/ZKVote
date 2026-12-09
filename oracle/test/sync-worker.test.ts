@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { Group } from '@semaphore-protocol/core';
 import { Wallet } from 'ethers';
@@ -15,10 +18,12 @@ import {
   OracleBlockchainClient,
   SEMAPHORE_GROUP_ABI,
 } from '../src/clients/blockchain-client';
+import { ExternalEligibilitySourceClient } from '../src/clients/external-source';
 import {
   RegistryHttpError,
   VoterRegistryClient,
 } from '../src/clients/registry-client';
+import { createRegistryMockFetch } from '../../registry-mock/src/server';
 import { OracleStateStore } from '../src/state/oracle-state';
 import { MerkleRootReconciler } from '../src/sync/root-reconciler';
 import {
@@ -164,6 +169,7 @@ function createSimulatedEnvironment(options?: {
           commitments: pending.map((r) => ({
             registrationId: r.id,
             identityCommitment: r.identityCommitment,
+            externalId: r.voterId,
           })),
         },
         REGISTRY_SIGNER_PRIVATE_KEY,
@@ -347,6 +353,13 @@ function createSimulatedEnvironment(options?: {
             }),
           );
         }
+        return txHash;
+      }
+
+      if (functionName === 'setMerkleRoot') {
+        const [, merkleRootArg] = args as [bigint, bigint, bigint];
+        currentFrozenRoot =
+          `0x${merkleRootArg.toString(16).padStart(64, '0')}` as Hex;
         return txHash;
       }
 
@@ -698,6 +711,281 @@ describe('VoterRegistryClient & EligibilitySyncWorker — Integrasi End-to-End',
     assert.equal(votingPhaseCycle.errorCode, 'ELECTION_NOT_IN_REGISTRATION');
     assert.equal(sim.getWriteContractCallCount(), 0);
     assert.deepEqual(worker.getActiveElectionIds(), []);
+  });
+
+  it('memverifikasi kelayakan setiap komitmen terhadap sumber DPT eksternal (OR-01) dan menolak pemilih tidak berhak sebelum transaksi on-chain', async () => {
+    const sim = createSimulatedEnvironment();
+    const externalSourceClient = new ExternalEligibilitySourceClient(
+      'http://127.0.0.1:3002',
+      createRegistryMockFetch(),
+    );
+
+    const stateStore = new OracleStateStore();
+    const verifier = new SnapshotVerifier({
+      expectedSignerAddress: REGISTRY_SIGNER_ADDRESS,
+      stateStore,
+    });
+    const registryClient = new VoterRegistryClient({
+      baseUrl: 'http://127.0.0.1:3001/api/registry',
+      apiKey: ORACLE_API_KEY,
+      fetchFn: sim.mockRegistryFetch,
+      retryOptions: { maxRetries: 0, initialDelayMs: 1 },
+    });
+    const blockchainClient = new OracleBlockchainClient({
+      publicClient: sim.mockPublicClient as never,
+      walletClient: sim.mockWalletClient as never,
+    });
+
+    const worker = new EligibilitySyncWorker({
+      registryClient,
+      blockchainClient,
+      externalSourceClient,
+      requireExternalEligibility: true,
+      verifier,
+      stateStore,
+      nowFn: () => FIXED_NOW,
+      retryOptions: { maxRetries: 0, initialDelayMs: 1 },
+      logger: () => {},
+    });
+
+    // 1. Jika ada pemilih cuti / tidak berhak (13521099) lolos ke snapshot, Oracle wajib menolak sebelum writeContract
+    sim.registrations.push({
+      id: 'reg-ineligible-ext',
+      voterId: '13521099',
+      electionId: 1,
+      identityCommitment: '800000000000000000008',
+      status: 'PENDING_APPROVAL',
+      leafIndex: null,
+      onChainTxHash: null,
+      onChainConfirmedAt: null,
+    });
+
+    const rejectedCycle = await worker.syncElectionOnce(1);
+    assert.equal(rejectedCycle.status, 'REJECTED_SNAPSHOT');
+    assert.equal(rejectedCycle.errorCode, 'EXTERNAL_ELIGIBILITY_REJECTED');
+    assert.equal(sim.getWriteContractCallCount(), 0);
+
+    // 2. Ganti dengan pemilih sah di DPT eksternal (13521001) -> lolos verifikasi & masuk ke Semaphore Group
+    sim.registrations.length = 0;
+    sim.registrations.push({
+      id: 'reg-eligible-ext',
+      voterId: '13521001',
+      electionId: 1,
+      identityCommitment: '810000000000000000008',
+      status: 'PENDING_APPROVAL',
+      leafIndex: null,
+      onChainTxHash: null,
+      onChainConfirmedAt: null,
+    });
+
+    const acceptedCycle = await worker.syncElectionOnce(1);
+    assert.equal(acceptedCycle.status, 'PROCESSED');
+    assert.equal(acceptedCycle.processedCount, 1);
+    assert.equal(sim.getWriteContractCallCount(), 1);
+  });
+
+  it('menghubungkan Semaphore Group Merkle root & depth ke ElectionManager.setMerkleRoot() secara konsisten dan idempoten (OR-02)', async () => {
+    const sim = createSimulatedEnvironment();
+    sim.registrations.push(
+      {
+        id: 'reg-root-1',
+        voterId: '13521001',
+        electionId: 1,
+        identityCommitment: '910000000000000000001',
+        status: 'PENDING_APPROVAL',
+        leafIndex: null,
+        onChainTxHash: null,
+        onChainConfirmedAt: null,
+      },
+      {
+        id: 'reg-root-2',
+        voterId: '13521002',
+        electionId: 1,
+        identityCommitment: '920000000000000000002',
+        status: 'PENDING_APPROVAL',
+        leafIndex: null,
+        onChainTxHash: null,
+        onChainConfirmedAt: null,
+      },
+    );
+
+    const stateStore = new OracleStateStore();
+    const verifier = new SnapshotVerifier({
+      expectedSignerAddress: REGISTRY_SIGNER_ADDRESS,
+      stateStore,
+    });
+    const registryClient = new VoterRegistryClient({
+      baseUrl: 'http://127.0.0.1:3001/api/registry',
+      apiKey: ORACLE_API_KEY,
+      fetchFn: sim.mockRegistryFetch,
+      retryOptions: { maxRetries: 0, initialDelayMs: 1 },
+    });
+    const blockchainClient = new OracleBlockchainClient({
+      publicClient: sim.mockPublicClient as never,
+      walletClient: sim.mockWalletClient as never,
+    });
+
+    const worker = new EligibilitySyncWorker({
+      registryClient,
+      blockchainClient,
+      verifier,
+      stateStore,
+      nowFn: () => FIXED_NOW,
+      retryOptions: { maxRetries: 0, initialDelayMs: 1 },
+      logger: () => {},
+    });
+
+    const cycle = await worker.syncElectionOnce(1);
+    assert.equal(cycle.status, 'PROCESSED');
+    assert.equal(sim.getWriteContractCallCount(), 2);
+
+    // Sinkronisasi & bekukan Merkle root resmi ke ElectionManager sebelum fase voting
+    const freezeRes = await worker.syncAndFreezeElectionMerkleRoot(1);
+    assert.equal(freezeRes.alreadySynced, false);
+    assert.equal(freezeRes.merkleRoot, sim.onChainGroup.root.toString());
+    assert.ok(freezeRes.merkleTreeDepth >= 1);
+    assert.ok(freezeRes.txHash?.startsWith('0x'));
+    assert.equal(sim.getWriteContractCallCount(), 3);
+
+    // Panggilan kedua bersifat idempoten karena root di ElectionManager sudah cocok
+    const secondFreezeRes = await worker.syncAndFreezeElectionMerkleRoot(1);
+    assert.equal(secondFreezeRes.alreadySynced, true);
+    assert.equal(secondFreezeRes.txHash, null);
+    assert.equal(sim.getWriteContractCallCount(), 3);
+  });
+
+  it('menemukan pemilihan aktif secara dinamis (OR-03) serta mempertahankan state dan memulihkan partial callback setelah restart (OR-04 & T10)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'zkvote-oracle-test-'));
+    const stateFilePath = join(tempDir, 'oracle-state.json');
+
+    try {
+      const sim = createSimulatedEnvironment();
+      sim.registrations.push({
+        id: 'reg-restart-1',
+        voterId: '13521001',
+        electionId: 1,
+        identityCommitment: '930000000000000000001',
+        status: 'PENDING_APPROVAL',
+        leafIndex: null,
+        onChainTxHash: null,
+        onChainConfirmedAt: null,
+      });
+
+      const customFetch: typeof fetch = async (input, init) => {
+        const urlStr =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (urlStr.endsWith('/oracle/elections')) {
+          return new Response(
+            JSON.stringify([
+              {
+                electionId: 1,
+                status: 'REGISTRATION',
+                frozenMerkleRoot: null,
+              },
+              {
+                electionId: 2,
+                status: 'REGISTRATION',
+                frozenMerkleRoot: null,
+              },
+              {
+                electionId: 3,
+                status: 'VOTING',
+                frozenMerkleRoot: '12345',
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        return sim.mockRegistryFetch(input, init);
+      };
+
+      // Instance 1 sebelum restart: gagal saat callback POST /oracle/confirm setelah addMember on-chain berhasil
+      const stateStore1 = new OracleStateStore({ stateFilePath });
+      const verifier1 = new SnapshotVerifier({
+        expectedSignerAddress: REGISTRY_SIGNER_ADDRESS,
+        stateStore: stateStore1,
+      });
+      const registryClient1 = new VoterRegistryClient({
+        baseUrl: 'http://127.0.0.1:3001/api/registry',
+        apiKey: ORACLE_API_KEY,
+        fetchFn: customFetch,
+        retryOptions: { maxRetries: 0, initialDelayMs: 1 },
+      });
+      const blockchainClient1 = new OracleBlockchainClient({
+        publicClient: sim.mockPublicClient as never,
+        walletClient: sim.mockWalletClient as never,
+      });
+
+      const worker1 = new EligibilitySyncWorker({
+        registryClient: registryClient1,
+        blockchainClient: blockchainClient1,
+        verifier: verifier1,
+        stateStore: stateStore1,
+        electionIds: [1],
+        autoDiscoverElections: true,
+        nowFn: () => FIXED_NOW,
+        retryOptions: { maxRetries: 0, initialDelayMs: 1 },
+        logger: () => {},
+      });
+
+      // Uji dynamic discovery (OR-03): menemukan electionId 1 dan 2 (mengabaikan electionId 3 yang sudah VOTING)
+      const discovered = await worker1.discoverActiveElections();
+      assert.deepEqual(discovered.sort(), [1, 2]);
+
+      sim.setFailConfirmTimes(1);
+      await assert.rejects(
+        () => worker1.syncElectionOnce(1),
+        (err: unknown) =>
+          err instanceof RegistryHttpError && err.statusCode === 503,
+      );
+
+      // Pending confirmation harus sudah tersimpan ke disk sebelum proses crash/restart
+      assert.ok(stateStore1.getPendingConfirmation(1));
+      assert.equal(sim.getWriteContractCallCount(), 1);
+      assert.equal(sim.registrations[0].status, 'PENDING_APPROVAL');
+
+      // Instance 2 setelah restart: membaca stateFilePath yang sama dari disk
+      const stateStore2 = new OracleStateStore({ stateFilePath });
+      assert.ok(stateStore2.getPendingConfirmation(1));
+
+      const verifier2 = new SnapshotVerifier({
+        expectedSignerAddress: REGISTRY_SIGNER_ADDRESS,
+        stateStore: stateStore2,
+      });
+      const worker2 = new EligibilitySyncWorker({
+        registryClient: registryClient1,
+        blockchainClient: blockchainClient1,
+        verifier: verifier2,
+        stateStore: stateStore2,
+        electionIds: [1],
+        nowFn: () => FIXED_NOW,
+        retryOptions: { maxRetries: 0, initialDelayMs: 1 },
+        logger: () => {},
+      });
+
+      // Pulihkan pending confirmation dari disk tanpa transaksi blockchain ulang
+      const flushed = await worker2.flushPendingConfirmations(1);
+      assert.ok(flushed);
+      assert.equal(flushed.confirmedCount, 1);
+      assert.equal(sim.registrations[0].status, 'REGISTERED');
+      assert.equal(sim.getWriteContractCallCount(), 1);
+      assert.equal(stateStore2.getPendingConfirmation(1), undefined);
+      assert.equal(stateStore2.getLastProcessedVersion(1), 1);
+
+      // Instance 3 setelah restart kedua: pastikan versi snapshot & komitmen terdaftar tetap bertahan di disk (anti-replay)
+      const stateStore3 = new OracleStateStore({ stateFilePath });
+      assert.equal(stateStore3.getLastProcessedVersion(1), 1);
+      assert.equal(
+        stateStore3.hasRegisteredCommitment(1, '930000000000000000001'),
+        true,
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
 

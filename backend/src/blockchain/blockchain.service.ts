@@ -13,11 +13,16 @@ import {
   parseAbi,
 } from 'viem';
 import { privateKeyToAccount, PrivateKeyAccount } from 'viem/accounts';
+import { resolveRequiredSecret } from '../common/config/security-config.util';
 
 export const ELECTION_MANAGER_ABI = parseAbi([
   'function getElection(uint256 electionId) view returns (string title, uint8 status, uint256 groupId, bytes32 frozenMerkleRoot, bytes32 encryptionKeyId, uint256 startTime, uint256 endTime)',
   'event ElectionCreated(uint256 indexed electionId, uint256 indexed groupId, string title, uint256 startTime, uint256 endTime)',
   'event ElectionClosed(uint256 indexed electionId, uint256 timestamp)',
+]);
+
+export const ELECTION_MANAGER_STRUCT_ABI = parseAbi([
+  'function getElection(uint256 electionId) view returns ((uint256 id, bytes32 keyId, uint256 merkleRoot, uint256 merkleTreeDepth, uint256 startTime, uint256 endTime, uint8 status, bool exists))',
 ]);
 
 export const SEMAPHORE_ABI = parseAbi([
@@ -33,6 +38,7 @@ export const VOTING_CONTRACT_ABI = parseAbi([
 
 export const RESULTS_REGISTRY_ABI = parseAbi([
   'function publishResult(uint256 electionId, uint256[] candidateCounts, bytes32 auditBundleHash) external',
+  'function getResult(uint256 electionId) view returns (uint256[] candidateCounts, bytes32 auditBundleHash, uint256 publishedAt, bool published)',
   'event ResultPublished(uint256 indexed electionId, bytes32 auditBundleHash, uint256 timestamp)',
 ]);
 
@@ -41,13 +47,19 @@ export interface OnChainElectionState {
   statusIndex: number;
   groupId: string;
   frozenMerkleRoot: string | null;
+  merkleTreeDepth?: number;
   encryptionKeyId: string | null;
   startTime: Date;
   endTime: Date;
 }
 
-const DEFAULT_RELAYER_KEY: Hex =
-  '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+export interface OnChainPublishedResult {
+  electionId: number;
+  candidateCounts: bigint[];
+  auditBundleHash: Hex;
+  publishedAt?: number;
+  published: boolean;
+}
 
 @Injectable()
 export class BlockchainService {
@@ -80,9 +92,11 @@ export class BlockchainService {
       transport: http(rpcUrl),
     });
 
-    const rawRelayerKey = (this.configService.get<string>(
+    const rawRelayerKey = resolveRequiredSecret(
+      this.configService,
       'RELAYER_PRIVATE_KEY',
-    ) ?? DEFAULT_RELAYER_KEY) as Hex;
+      { minLength: 66 },
+    ) as Hex;
 
     this.relayerAccount = privateKeyToAccount(rawRelayerKey);
 
@@ -137,12 +151,16 @@ export class BlockchainService {
 
   /**
    * Membaca konfigurasi pemilihan dari ElectionManager.sol jika kontrak sudah ter-deploy.
+   * Mendukung tuple ABI maupun struct ABI dari ElectionManager.sol (SC-04).
    * Mengembalikan null apabila node RPC belum aktif atau kontrak belum tersedia.
    */
   async readOnChainElection(
     electionId: number,
   ): Promise<OnChainElectionState | null> {
     const { electionManager } = this.getContractAddresses();
+    const zeroBytes32 =
+      '0x0000000000000000000000000000000000000000000000000000000000000000';
+
     try {
       const result = await this.publicClient.readContract({
         address: electionManager,
@@ -151,33 +169,73 @@ export class BlockchainService {
         args: [BigInt(electionId)],
       });
 
-      const [
-        title,
-        statusIndex,
-        groupId,
-        frozenMerkleRoot,
-        encryptionKeyId,
-        startTime,
-        endTime,
-      ] = result;
+      if (Array.isArray(result)) {
+        const [
+          title,
+          statusIndex,
+          groupId,
+          frozenMerkleRoot,
+          encryptionKeyId,
+          startTime,
+          endTime,
+        ] = result;
 
-      const zeroBytes32 =
-        '0x0000000000000000000000000000000000000000000000000000000000000000';
+        return {
+          title,
+          statusIndex: Number(statusIndex),
+          groupId: groupId.toString(),
+          frozenMerkleRoot:
+            frozenMerkleRoot && frozenMerkleRoot !== zeroBytes32
+              ? BigInt(frozenMerkleRoot).toString()
+              : null,
+          encryptionKeyId:
+            encryptionKeyId && encryptionKeyId !== zeroBytes32
+              ? encryptionKeyId
+              : null,
+          startTime: new Date(Number(startTime) * 1000),
+          endTime: new Date(Number(endTime) * 1000),
+        };
+      }
+    } catch {
+      // Lanjutkan ke fallback struct ABI
+    }
+
+    try {
+      const structResult = (await this.publicClient.readContract({
+        address: electionManager,
+        abi: ELECTION_MANAGER_STRUCT_ABI,
+        functionName: 'getElection',
+        args: [BigInt(electionId)],
+      })) as {
+        id: bigint;
+        keyId: Hex;
+        merkleRoot: bigint;
+        merkleTreeDepth: bigint;
+        startTime: bigint;
+        endTime: bigint;
+        status: number;
+        exists: boolean;
+      };
+
+      if (!structResult || !structResult.exists) {
+        return null;
+      }
 
       return {
-        title,
-        statusIndex: Number(statusIndex),
-        groupId: groupId.toString(),
+        title: `Pemilihan #${electionId}`,
+        statusIndex: Number(structResult.status),
+        groupId: structResult.id.toString(),
         frozenMerkleRoot:
-          frozenMerkleRoot && frozenMerkleRoot !== zeroBytes32
-            ? BigInt(frozenMerkleRoot).toString()
+          structResult.merkleRoot && structResult.merkleRoot > 0n
+            ? structResult.merkleRoot.toString()
             : null,
+        merkleTreeDepth: Number(structResult.merkleTreeDepth),
         encryptionKeyId:
-          encryptionKeyId && encryptionKeyId !== zeroBytes32
-            ? encryptionKeyId
+          structResult.keyId && structResult.keyId !== zeroBytes32
+            ? structResult.keyId
             : null,
-        startTime: new Date(Number(startTime) * 1000),
-        endTime: new Date(Number(endTime) * 1000),
+        startTime: new Date(Number(structResult.startTime) * 1000),
+        endTime: new Date(Number(structResult.endTime) * 1000),
       };
     } catch (error) {
       this.logger.debug(
@@ -185,6 +243,41 @@ export class BlockchainService {
           error instanceof Error ? error.message : String(error)
         }`,
       );
+      return null;
+    }
+  }
+
+  /**
+   * Membaca hasil perhitungan suara yang telah dipublikasikan di ResultsRegistry.sol (jika tersedia).
+   */
+  async readOnChainPublishedResult(
+    electionId: number,
+  ): Promise<OnChainPublishedResult | null> {
+    const { resultsRegistry } = this.getContractAddresses();
+    const zeroBytes32 =
+      '0x0000000000000000000000000000000000000000000000000000000000000000';
+
+    try {
+      const result = (await this.publicClient.readContract({
+        address: resultsRegistry,
+        abi: RESULTS_REGISTRY_ABI,
+        functionName: 'getResult',
+        args: [BigInt(electionId)],
+      })) as readonly [readonly bigint[], Hex, bigint, boolean];
+
+      const [candidateCounts, auditBundleHash, publishedAt, published] = result;
+      if (!published || !auditBundleHash || auditBundleHash === zeroBytes32) {
+        return null;
+      }
+
+      return {
+        electionId,
+        candidateCounts: [...candidateCounts],
+        auditBundleHash,
+        publishedAt: Number(publishedAt),
+        published,
+      };
+    } catch {
       return null;
     }
   }

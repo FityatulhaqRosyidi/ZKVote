@@ -186,6 +186,73 @@ export class VoterRegistryClient {
     }, this.retryOptions);
   }
 
+  /**
+   * Menemukan daftar electionId yang sedang aktif (fase REGISTRATION / DRAFT) dari Backend API (OR-03).
+   */
+  async discoverActiveElections(): Promise<number[]> {
+    const candidateUrls = [
+      `${this.baseUrl}/oracle/elections`,
+      `${this.baseUrl.replace(/\/registry$/, '')}/elections`,
+    ];
+
+    for (const url of candidateUrls) {
+      try {
+        const response = await this.fetchFn(url, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'x-oracle-api-key': this.apiKey,
+          },
+        });
+
+        if (!response.ok) {
+          continue;
+        }
+
+        const body = await this.parseJsonResponse(response);
+        const list = Array.isArray(body)
+          ? body
+          : Array.isArray((body as { elections?: unknown[] })?.elections)
+            ? (body as { elections: unknown[] }).elections
+            : [];
+
+        const activeIds: number[] = [];
+        for (const item of list) {
+          if (typeof item === 'number' && Number.isInteger(item) && item > 0) {
+            activeIds.push(item);
+            continue;
+          }
+          if (item && typeof item === 'object') {
+            const record = item as {
+              electionId?: number;
+              status?: string;
+              frozenMerkleRoot?: string | null;
+            };
+            const id = Number(record.electionId);
+            if (!Number.isInteger(id) || id <= 0) {
+              continue;
+            }
+            const status = record.status ?? 'REGISTRATION';
+            if (
+              (status === 'REGISTRATION' || status === 'DRAFT') &&
+              !record.frozenMerkleRoot
+            ) {
+              activeIds.push(id);
+            }
+          }
+        }
+
+        if (activeIds.length > 0) {
+          return Array.from(new Set(activeIds)).sort((a, b) => a - b);
+        }
+      } catch {
+        // Lanjutkan ke kandidat URL berikutnya
+      }
+    }
+
+    return [];
+  }
+
   private async parseJsonResponse(response: Response): Promise<unknown> {
     const text = await response.text();
     if (!text.trim()) {

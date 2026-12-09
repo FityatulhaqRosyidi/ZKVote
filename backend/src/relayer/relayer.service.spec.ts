@@ -90,6 +90,7 @@ describe('RelayerService (Anonymous Vote Relayer & Sequential Nonce Queue)', () 
     },
     relayerTransactionLog: {
       findUnique: jest.fn(),
+      findMany: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
     },
@@ -242,6 +243,75 @@ describe('RelayerService (Anonymous Vote Relayer & Sequential Nonce Queue)', () 
     await expect(
       relayerService.submitVote(buildValidDto('777888999')),
     ).rejects.toThrow(BadGatewayException);
+  });
+
+  it('menolak (502 Bad Gateway) apabila pengecekan nullifierUsed ke RPC gagal dan tidak mengembalikannya sebagai false (BE-01 & T08)', async () => {
+    mockPublicClient.readContract.mockRejectedValueOnce(
+      new Error('HttpRequestError: Besu RPC node unreachable'),
+    );
+
+    await expect(
+      relayerService.submitVote(buildValidDto('333444555')),
+    ).rejects.toThrow(BadGatewayException);
+    expect(mockWalletClient.writeContract).not.toHaveBeenCalled();
+  });
+
+  it('mempertahankan status SUBMITTED saat terjadi timeout receipt setelah writeContract dan merekonsiliasinya menjadi CONFIRMED tanpa suara ganda (BE-01 & T08)', async () => {
+    const nullifier = '555666777888';
+    const broadcastedTxHash =
+      '0x9999111122223333444455556666777788889999000011112222333344445555';
+
+    let storedLog: any = null;
+    mockPrisma.relayerTransactionLog.findUnique.mockImplementation(
+      async ({ where }) => {
+        if (
+          storedLog &&
+          (where.id === storedLog.id || where.nullifier === storedLog.nullifier)
+        ) {
+          return storedLog;
+        }
+        return null;
+      },
+    );
+    mockPrisma.relayerTransactionLog.create.mockImplementation(
+      async ({ data }) => {
+        storedLog = { id: 'log-timeout-1', ...data };
+        return storedLog;
+      },
+    );
+    mockPrisma.relayerTransactionLog.update.mockImplementation(
+      async ({ data }) => {
+        storedLog = { ...storedLog, ...data };
+        return storedLog;
+      },
+    );
+
+    mockWalletClient.writeContract.mockResolvedValueOnce(broadcastedTxHash);
+    mockPublicClient.waitForTransactionReceipt.mockRejectedValueOnce(
+      new Error('WaitForTransactionReceiptTimeoutError: Timed out waiting for receipt'),
+    );
+
+    await expect(
+      relayerService.submitVote(buildValidDto(nullifier)),
+    ).rejects.toThrow(BadGatewayException);
+
+    // Status harus tetap SUBMITTED (bukan REVERTED) karena txHash sudah ter-broadcast
+    expect(storedLog.status).toBe(RelayerTxStatus.SUBMITTED);
+    expect(storedLog.txHash).toBe(broadcastedTxHash);
+
+    // Rekonsiliasi transaksi menggantung ketika receipt akhirnya tersedia di blockchain
+    mockPrisma.relayerTransactionLog.findMany.mockResolvedValueOnce([
+      storedLog,
+    ]);
+    mockPublicClient.waitForTransactionReceipt.mockResolvedValueOnce({
+      status: 'success',
+      blockNumber: 90n,
+    });
+
+    const reconcileRes = await relayerService.reconcilePendingTransactions(1);
+    expect(reconcileRes.checkedCount).toBe(1);
+    expect(reconcileRes.confirmedCount).toBe(1);
+    expect(storedLog.status).toBe(RelayerTxStatus.CONFIRMED);
   });
 });
 

@@ -1,4 +1,9 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { ElectionStatus, Prisma, RegistrationStatus } from '@prisma/client';
 import { Group } from '@semaphore-protocol/core';
 import { electionScope } from '@zkvote/crypto/ballot-format';
@@ -13,6 +18,14 @@ const ONCHAIN_STATUS_MAP: Record<number, ElectionStatus> = {
   2: ElectionStatus.VOTING,
   3: ElectionStatus.CLOSED,
   4: ElectionStatus.FINALIZED,
+};
+
+const STATUS_ORDINAL: Record<ElectionStatus, number> = {
+  [ElectionStatus.DRAFT]: 0,
+  [ElectionStatus.REGISTRATION]: 1,
+  [ElectionStatus.VOTING]: 2,
+  [ElectionStatus.CLOSED]: 3,
+  [ElectionStatus.FINALIZED]: 4,
 };
 
 @Injectable()
@@ -161,18 +174,107 @@ export class ElectionService {
       where: { electionId },
     });
 
+    const onChainStatus = onChainState
+      ? ONCHAIN_STATUS_MAP[onChainState.statusIndex]
+      : undefined;
+
+    // BE-03: Validasi konsistensi dengan chain aktual apabila ElectionManager on-chain tersedia
+    if (onChainState) {
+      if (
+        dto.status &&
+        onChainStatus &&
+        dto.status !== onChainStatus
+      ) {
+        throw new ConflictException(
+          `Status pada DTO (${dto.status}) tidak cocok dengan status di ElectionManager on-chain (${onChainStatus})`,
+        );
+      }
+
+      if (
+        dto.frozenMerkleRoot &&
+        onChainState.frozenMerkleRoot &&
+        BigInt(dto.frozenMerkleRoot).toString() !==
+          BigInt(onChainState.frozenMerkleRoot).toString()
+      ) {
+        throw new ConflictException(
+          `frozenMerkleRoot pada DTO (${dto.frozenMerkleRoot}) tidak cocok dengan Merkle root di ElectionManager on-chain (${onChainState.frozenMerkleRoot})`,
+        );
+      }
+
+      if (
+        onChainState.encryptionKeyId &&
+        onChainState.encryptionKeyId.toLowerCase() !== keyId.toLowerCase()
+      ) {
+        throw new ConflictException(
+          `encryptionKeyId lokal (${keyId}) tidak cocok dengan encryptionKeyId di ElectionManager on-chain (${onChainState.encryptionKeyId})`,
+        );
+      }
+    }
+
     const resolvedStatus =
+      onChainStatus ??
       dto.status ??
-      (onChainState
-        ? ONCHAIN_STATUS_MAP[onChainState.statusIndex]
-        : undefined) ??
       existing?.status ??
       ElectionStatus.REGISTRATION;
 
+    // BE-03: Cegah transisi status mundur (mis. VOTING -> REGISTRATION atau FINALIZED -> VOTING)
+    if (
+      existing &&
+      STATUS_ORDINAL[resolvedStatus] < STATUS_ORDINAL[existing.status]
+    ) {
+      throw new ForbiddenException(
+        `Transisi status pemilihan mundur tidak diizinkan (dari ${existing.status} ke ${resolvedStatus})`,
+      );
+    }
+
+    // BE-03: Kunci metadata kritis selama dan setelah fase VOTING
+    const isLockedPhase =
+      existing !== null &&
+      STATUS_ORDINAL[existing.status] >= STATUS_ORDINAL[ElectionStatus.VOTING];
+
+    if (isLockedPhase && existing) {
+      if (
+        dto.frozenMerkleRoot &&
+        existing.frozenMerkleRoot &&
+        BigInt(dto.frozenMerkleRoot).toString() !==
+          BigInt(existing.frozenMerkleRoot).toString()
+      ) {
+        throw new ForbiddenException(
+          'Override metadata kritis ditolak: frozenMerkleRoot tidak dapat diubah setelah fase VOTING dimulai',
+        );
+      }
+
+      if (
+        dto.semaphoreGroupId &&
+        dto.semaphoreGroupId !== existing.semaphoreGroupId
+      ) {
+        throw new ForbiddenException(
+          'Override metadata kritis ditolak: semaphoreGroupId tidak dapat diubah setelah fase VOTING dimulai',
+        );
+      }
+
+      if (Array.isArray(dto.candidates) && dto.candidates.length > 0) {
+        throw new ForbiddenException(
+          'Override metadata kritis ditolak: daftar kandidat tidak dapat diubah setelah fase VOTING dimulai',
+        );
+      }
+
+      if (
+        (dto.startTime &&
+          new Date(dto.startTime).getTime() !== existing.startTime.getTime()) ||
+        (dto.endTime &&
+          new Date(dto.endTime).getTime() !== existing.endTime.getTime())
+      ) {
+        throw new ForbiddenException(
+          'Override metadata kritis ditolak: jadwal pemilihan (startTime/endTime) tidak dapat diubah setelah fase VOTING dimulai',
+        );
+      }
+    }
+
     let resolvedFrozenRoot =
-      dto.frozenMerkleRoot ??
       onChainState?.frozenMerkleRoot ??
       existing?.frozenMerkleRoot ??
+      dto.frozenMerkleRoot ??
       null;
 
     // Jika status beralih ke VOTING dan frozenMerkleRoot belum terisi,
@@ -208,18 +310,22 @@ export class ElectionService {
       `Pemilihan #${electionId}`;
 
     const resolvedGroupId =
-      dto.semaphoreGroupId ??
       onChainState?.groupId ??
+      dto.semaphoreGroupId ??
       existing?.semaphoreGroupId ??
       String(electionId);
 
-    const resolvedStartTime = dto.startTime
-      ? new Date(dto.startTime)
-      : onChainState?.startTime ?? existing?.startTime ?? now;
+    const resolvedStartTime =
+      onChainState?.startTime ??
+      (dto.startTime ? new Date(dto.startTime) : undefined) ??
+      existing?.startTime ??
+      now;
 
-    const resolvedEndTime = dto.endTime
-      ? new Date(dto.endTime)
-      : onChainState?.endTime ?? existing?.endTime ?? defaultEndTime;
+    const resolvedEndTime =
+      onChainState?.endTime ??
+      (dto.endTime ? new Date(dto.endTime) : undefined) ??
+      existing?.endTime ??
+      defaultEndTime;
 
     const syncedElection = await this.prisma.electionMetadata.upsert({
       where: { electionId },

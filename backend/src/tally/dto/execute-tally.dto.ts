@@ -70,5 +70,27 @@ export class ExecuteTallyDto {
   @IsOptional()
   @IsBoolean()
   skipOnChainPublish?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Batas blok awal inklusif saat membaca event VoteCast dari VotingContract (BE-02)',
+    minimum: 0,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  fromBlock?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Batas blok akhir inklusif saat membaca event VoteCast dari VotingContract (BE-02)',
+    minimum: 0,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  toBlock?: number;
 }
 

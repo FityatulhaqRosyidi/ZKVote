@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -15,8 +16,14 @@ import {
   keccak256,
   verifyMessage,
 } from 'ethers';
+import { Hex } from 'viem';
 import { SNARK_FIELD } from '@zkvote/crypto/ballot-format';
 import { PrismaService } from '../prisma/prisma.service';
+import { BlockchainService } from '../blockchain/blockchain.service';
+import {
+  isProductionEnv,
+  resolveRequiredSecret,
+} from '../common/config/security-config.util';
 import { RegisterCommitmentDto } from './dto/register-commitment.dto';
 import {
   OracleConfirmationItemDto,
@@ -26,6 +33,7 @@ import {
 export interface EligibilityCommitmentItem {
   registrationId: string;
   identityCommitment: string;
+  externalId?: string;
 }
 
 export interface SignedEligibilitySnapshot {
@@ -118,7 +126,8 @@ export class RegistryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
-  ) {}
+    @Optional() private readonly blockchainService?: BlockchainService,
+  ) { }
 
   /**
    * Memvalidasi bahwa identityCommitment adalah bilangan bulat positif
@@ -317,6 +326,13 @@ export class RegistryService {
         electionId,
         status: RegistrationStatus.PENDING_APPROVAL,
       },
+      include: {
+        voter: {
+          select: {
+            externalId: true,
+          },
+        },
+      },
       orderBy: {
         registeredAt: 'asc',
       },
@@ -338,6 +354,7 @@ export class RegistryService {
       (reg) => ({
         registrationId: reg.id,
         identityCommitment: reg.identityCommitment,
+        ...(reg.voter?.externalId ? { externalId: reg.voter.externalId } : {}),
       }),
     );
 
@@ -351,9 +368,11 @@ export class RegistryService {
       commitmentsHash,
     });
 
-    const signingKey =
-      this.configService.get<string>('REGISTRY_SIGNING_KEY') ??
-      DEFAULT_DEV_SIGNING_KEY;
+    const signingKey = resolveRequiredSecret(
+      this.configService,
+      'REGISTRY_SIGNING_KEY',
+      { minLength: 66 },
+    );
     const wallet = new Wallet(signingKey);
     const signature = await wallet.signMessage(getBytes(payloadHash));
 
@@ -385,6 +404,13 @@ export class RegistryService {
   /**
    * Callback dari Eligibility Oracle setelah identityCommitment berhasil
    * ditambahkan ke Semaphore Group Contract on-chain.
+   *
+   * Catatan Keamanan & Trust Model (OR-05):
+   * - Endpoint ini dilindungi oleh OracleApiKeyGuard dan menerima laporan konfirmasi
+   *   dari layanan Eligibility Oracle yang terautentikasi.
+   * - Validasi ini mengikat setiap item konfirmasi terhadap electionId, registrationId,
+   *   format txHash, keunikan leafIndex dalam batch, fase pemilihan, dan versi snapshot,
+   *   serta menangani replay callback secara idempoten dan menolak overwrite yang konflik.
    */
   async confirmOnChainRegistrations(dto: UpdateOnChainStatusDto) {
     const items: OracleConfirmationItemDto[] = [];
@@ -418,6 +444,49 @@ export class RegistryService {
       );
     }
 
+    if (
+      election.status !== undefined &&
+      election.status !== ElectionStatus.REGISTRATION &&
+      election.status !== ElectionStatus.DRAFT
+    ) {
+      throw new ForbiddenException(
+        `Konfirmasi registrasi ditolak: Pemilihan tidak sedang dalam fase registrasi (status saat ini: ${election.status})`,
+      );
+    }
+
+    if (dto.snapshotVersion !== undefined) {
+      if (!Number.isInteger(dto.snapshotVersion) || dto.snapshotVersion < 1) {
+        throw new BadRequestException(
+          `Versi snapshot (${dto.snapshotVersion}) tidak valid`,
+        );
+      }
+
+      const targetSnapshot = await this.prisma.eligibilitySnapshot.findFirst({
+        where: {
+          electionId: dto.electionId,
+          version: dto.snapshotVersion,
+        },
+      });
+
+      if (targetSnapshot === null) {
+        throw new NotFoundException(
+          `Snapshot version=${dto.snapshotVersion} untuk electionId=${dto.electionId} tidak ditemukan`,
+        );
+      }
+
+      if (
+        targetSnapshot &&
+        targetSnapshot.version === dto.snapshotVersion &&
+        targetSnapshot.electionId !== dto.electionId
+      ) {
+        throw new BadRequestException(
+          `Snapshot version=${dto.snapshotVersion} tidak terikat pada electionId=${dto.electionId}`,
+        );
+      }
+    }
+
+    const seenCommitments = new Set<string>();
+    const seenLeafIndices = new Set<number>();
     const now = new Date();
     const updatedRecords = [];
 
@@ -425,6 +494,33 @@ export class RegistryService {
       const normalizedCommitment = this.validateIdentityCommitment(
         item.identityCommitment,
       );
+
+      const trimmedTxHash = item.txHash?.trim();
+      if (!trimmedTxHash || !/^0x[0-9a-zA-Z]+$/.test(trimmedTxHash)) {
+        throw new BadRequestException(
+          `Format txHash tidak valid untuk identityCommitment=${normalizedCommitment}`,
+        );
+      }
+
+      if (!Number.isInteger(item.leafIndex) || item.leafIndex < 0) {
+        throw new BadRequestException(
+          `leafIndex tidak valid (${item.leafIndex}) untuk identityCommitment=${normalizedCommitment}`,
+        );
+      }
+
+      if (seenCommitments.has(normalizedCommitment)) {
+        throw new BadRequestException(
+          `Duplikasi identityCommitment (${normalizedCommitment}) di dalam satu payload callback konfirmasi`,
+        );
+      }
+      seenCommitments.add(normalizedCommitment);
+
+      if (seenLeafIndices.has(item.leafIndex)) {
+        throw new BadRequestException(
+          `Duplikasi leafIndex (${item.leafIndex}) di dalam satu payload callback konfirmasi`,
+        );
+      }
+      seenLeafIndices.add(item.leafIndex);
 
       const registration = await this.prisma.voterRegistration.findUnique({
         where: {
@@ -441,12 +537,61 @@ export class RegistryService {
         );
       }
 
+      if (
+        item.registrationId &&
+        registration.id &&
+        item.registrationId.trim() !== registration.id
+      ) {
+        throw new BadRequestException(
+          `registrationId (${item.registrationId}) tidak cocok dengan record registrasi (${registration.id}) untuk komitmen ${normalizedCommitment}`,
+        );
+      }
+
+      if (registration.status === RegistrationStatus.REJECTED) {
+        throw new ForbiddenException(
+          `Registrasi dengan identityCommitment=${normalizedCommitment} telah berstatus REJECTED dan tidak dapat dikonfirmasi`,
+        );
+      }
+
+      if (registration.status === RegistrationStatus.REGISTERED) {
+        if (
+          registration.leafIndex === item.leafIndex &&
+          registration.onChainTxHash === trimmedTxHash
+        ) {
+          updatedRecords.push({
+            registrationId: registration.id,
+            identityCommitment: registration.identityCommitment,
+            status: registration.status,
+            leafIndex: registration.leafIndex,
+            onChainTxHash: registration.onChainTxHash,
+            onChainConfirmedAt: registration.onChainConfirmedAt,
+          });
+          continue;
+        }
+
+        throw new ConflictException(
+          `Konflik konfirmasi on-chain: komitmen ${normalizedCommitment} sudah terdaftar dengan leafIndex=${registration.leafIndex} dan txHash=${registration.onChainTxHash}`,
+        );
+      }
+
+      // OR-05: Verifikasi receipt transaksi on-chain apabila VERIFY_ORACLE_TX_RECEIPT aktif atau mode production
+      const shouldVerifyReceipt =
+        this.configService.get<string>('VERIFY_ORACLE_TX_RECEIPT') === 'true' ||
+        isProductionEnv(this.configService);
+
+      if (shouldVerifyReceipt && this.blockchainService) {
+        await this.verifyOnChainRegistrationReceipt(
+          trimmedTxHash,
+          normalizedCommitment,
+        );
+      }
+
       const updated = await this.prisma.voterRegistration.update({
         where: { id: registration.id },
         data: {
           status: RegistrationStatus.REGISTERED,
           leafIndex: item.leafIndex,
-          onChainTxHash: item.txHash,
+          onChainTxHash: trimmedTxHash,
           onChainConfirmedAt: now,
         },
       });
@@ -479,6 +624,53 @@ export class RegistryService {
       confirmedCount: updatedRecords.length,
       confirmations: updatedRecords,
     };
+  }
+
+  /**
+   * Memverifikasi receipt transaksi addMember on-chain untuk callback Oracle (OR-05).
+   */
+  private async verifyOnChainRegistrationReceipt(
+    txHash: string,
+    identityCommitment: string,
+  ): Promise<void> {
+    if (!this.blockchainService) {
+      return;
+    }
+
+    const publicClient = this.blockchainService.getPublicClient() as unknown as {
+      getTransactionReceipt?: (args: { hash: Hex }) => Promise<{
+        status: 'success' | 'reverted';
+      }>;
+    };
+
+    if (typeof publicClient?.getTransactionReceipt !== 'function') {
+      return;
+    }
+
+    if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw new BadRequestException(
+        `Format txHash on-chain tidak valid (${txHash}) untuk identityCommitment=${identityCommitment}`,
+      );
+    }
+
+    let receipt: { status: 'success' | 'reverted' };
+    try {
+      receipt = await publicClient.getTransactionReceipt({
+        hash: txHash as Hex,
+      });
+    } catch (error) {
+      throw new BadRequestException(
+        `Receipt transaksi on-chain (${txHash}) tidak ditemukan atau gagal diverifikasi: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    if (receipt.status !== 'success') {
+      throw new ConflictException(
+        `Transaksi registrasi on-chain (${txHash}) berstatus ${receipt.status} untuk identityCommitment=${identityCommitment}`,
+      );
+    }
   }
 }
 
