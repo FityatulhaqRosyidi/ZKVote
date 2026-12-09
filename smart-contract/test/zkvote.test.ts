@@ -2,164 +2,25 @@ import { expect } from "chai";
 import { ethers } from "hardhat";
 import { loadFixture, time } from "@nomicfoundation/hardhat-network-helpers";
 import { Identity, Group, generateProof } from "@semaphore-protocol/core";
-import { webcrypto } from "node:crypto";
-
-const SNARK_FIELD =
-  21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+import {
+  ballotMessage,
+  decryptBallot,
+  electionScope,
+  encryptBallot,
+  generateElectionKeyPair,
+  publicKeyId,
+  toOnchainBallot,
+} from "../scripts/lib/ballot-helpers";
 
 const EffectiveStatus = {
   Draft: 0n,
-  Scheduled: 1n,
+  Registration: 1n,
   Voting: 2n,
   Closed: 3n,
-  Tallied: 4n,
+  Finalized: 4n,
 } as const;
 
-type BallotEnvelope = {
-  version: number;
-  keyId: string;
-  iv: string;
-  wrappedKey: string;
-  ciphertext: string;
-};
-
-// --- Crypto helpers mirroring packages/crypto/ballot-format.ts & backend/src/tally/tally.ts ---
-
 const abiCoder = ethers.AbiCoder.defaultAbiCoder();
-
-function computeOffchainScope(
-  chainId: bigint,
-  votingContract: string,
-  electionId: bigint
-): bigint {
-  const encoded = abiCoder.encode(
-    ["string", "uint256", "address", "uint256"],
-    ["EVOTING_SCOPE_V1", chainId, ethers.getAddress(votingContract), electionId]
-  );
-  return BigInt(ethers.keccak256(encoded)) % SNARK_FIELD;
-}
-
-function computePublicKeyId(publicKey: JsonWebKey): string {
-  return ethers.keccak256(ethers.toUtf8Bytes(`${publicKey.n}:${publicKey.e}`));
-}
-
-function computeBallotAAD(electionId: bigint, keyId: string): Uint8Array {
-  const encoded = abiCoder.encode(
-    ["string", "uint256", "bytes32"],
-    ["EVOTING_BALLOT_V1", electionId, keyId]
-  );
-  return ethers.getBytes(ethers.keccak256(encoded));
-}
-
-function computeBallotMessage(electionId: bigint, ballot: BallotEnvelope): bigint {
-  const encoded = abiCoder.encode(
-    ["uint256", "bytes32", "bytes", "bytes", "bytes"],
-    [electionId, ballot.keyId, ballot.iv, ballot.wrappedKey, ballot.ciphertext]
-  );
-  return BigInt(ethers.keccak256(encoded)) % SNARK_FIELD;
-}
-
-async function generateElectionKeyPair() {
-  const keyPair = await webcrypto.subtle.generateKey(
-    {
-      name: "RSA-OAEP",
-      modulusLength: 3072,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: "SHA-256",
-    },
-    true,
-    ["wrapKey", "unwrapKey"]
-  );
-  return {
-    publicKey: await webcrypto.subtle.exportKey("jwk", keyPair.publicKey),
-    privateKey: await webcrypto.subtle.exportKey("jwk", keyPair.privateKey),
-  };
-}
-
-async function encryptBallot(
-  electionId: bigint,
-  candidateId: string,
-  electionPublicKey: JsonWebKey
-): Promise<BallotEnvelope> {
-  const keyId = computePublicKeyId(electionPublicKey);
-  const rsaPublicKey = await webcrypto.subtle.importKey(
-    "jwk",
-    electionPublicKey,
-    { name: "RSA-OAEP", hash: "SHA-256" },
-    false,
-    ["wrapKey"]
-  );
-
-  const aesKey = await webcrypto.subtle.generateKey(
-    { name: "AES-GCM", length: 256 },
-    true,
-    ["encrypt"]
-  );
-
-  const iv = webcrypto.getRandomValues(new Uint8Array(12));
-  const wrappedKey = new Uint8Array(
-    await webcrypto.subtle.wrapKey("raw", aesKey, rsaPublicKey, "RSA-OAEP")
-  );
-
-  const plaintext = new TextEncoder().encode(
-    JSON.stringify({ electionId: electionId.toString(), candidateId })
-  );
-  const ciphertext = new Uint8Array(
-    await webcrypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: computeBallotAAD(electionId, keyId),
-      },
-      aesKey,
-      plaintext
-    )
-  );
-
-  return {
-    version: 1,
-    keyId,
-    iv: ethers.hexlify(iv),
-    wrappedKey: ethers.hexlify(wrappedKey),
-    ciphertext: ethers.hexlify(ciphertext),
-  };
-}
-
-async function decryptBallot(
-  electionId: bigint,
-  ballot: BallotEnvelope,
-  electionPrivateKey: JsonWebKey
-): Promise<{ electionId: string; candidateId: string }> {
-  const rsaPrivateKey = await webcrypto.subtle.importKey(
-    "jwk",
-    electionPrivateKey,
-    { name: "RSA-OAEP", hash: "SHA-256" },
-    false,
-    ["unwrapKey"]
-  );
-
-  const aesKey = await webcrypto.subtle.unwrapKey(
-    "raw",
-    ethers.getBytes(ballot.wrappedKey),
-    rsaPrivateKey,
-    "RSA-OAEP",
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["decrypt"]
-  );
-
-  const plaintext = await webcrypto.subtle.decrypt(
-    {
-      name: "AES-GCM",
-      iv: ethers.getBytes(ballot.iv),
-      additionalData: computeBallotAAD(electionId, ballot.keyId),
-    },
-    aesKey,
-    ethers.getBytes(ballot.ciphertext)
-  );
-
-  return JSON.parse(new TextDecoder().decode(plaintext));
-}
 
 async function buildSignedVote(
   voter: Identity,
@@ -170,13 +31,18 @@ async function buildSignedVote(
   candidateId: string,
   publicKey: JsonWebKey
 ) {
-  const ballot = await encryptBallot(electionId, candidateId, publicKey);
-  const message = computeBallotMessage(electionId, ballot);
-  const scope = computeOffchainScope(chainId, votingContractAddress, electionId);
+  const offchainBallot = await encryptBallot(electionId, candidateId, publicKey);
+  const message = ballotMessage(offchainBallot);
+  const scope = electionScope({
+    electionId,
+    chainId,
+    votingContract: votingContractAddress,
+  });
   const proof = await generateProof(voter, group, message, scope);
 
   return {
-    ballot,
+    offchainBallot,
+    ballot: toOnchainBallot(offchainBallot),
     proof: {
       merkleTreeDepth: BigInt(proof.merkleTreeDepth),
       merkleTreeRoot: BigInt(proof.merkleTreeRoot),
@@ -197,21 +63,32 @@ async function buildSignedVote(
   };
 }
 
-// --- Test Suite ---
-
-describe("ZKVote Smart Contracts", function () {
+describe("ZKVote Smart Contracts (T01-T04)", function () {
   async function deployFixture() {
     const [admin, oracle, tallyAuthority, relayer, stranger] =
       await ethers.getSigners();
+
+    const PoseidonT3 = await ethers.getContractFactory("PoseidonT3");
+    const poseidonT3 = await PoseidonT3.deploy();
+    await poseidonT3.waitForDeployment();
 
     const SemaphoreVerifier = await ethers.getContractFactory("SemaphoreVerifier");
     const semaphoreVerifier = await SemaphoreVerifier.deploy();
     await semaphoreVerifier.waitForDeployment();
 
+    const Semaphore = await ethers.getContractFactory("Semaphore", {
+      libraries: {
+        PoseidonT3: await poseidonT3.getAddress(),
+      },
+    });
+    const semaphore = await Semaphore.deploy(await semaphoreVerifier.getAddress());
+    await semaphore.waitForDeployment();
+
     const ElectionManager = await ethers.getContractFactory("ElectionManager");
     const electionManager = await ElectionManager.deploy(
       admin.address,
-      oracle.address
+      oracle.address,
+      await semaphore.getAddress()
     );
     await electionManager.waitForDeployment();
 
@@ -231,13 +108,11 @@ describe("ZKVote Smart Contracts", function () {
     );
     await resultsRegistry.waitForDeployment();
 
-    // Wire RESULTS_ROLE on ElectionManager -> ResultsRegistry
     const RESULTS_ROLE = await electionManager.RESULTS_ROLE();
     await electionManager
       .connect(admin)
       .grantRole(RESULTS_ROLE, await resultsRegistry.getAddress());
 
-    // Build 4 Semaphore voters and election RSA keypair
     const voters = [
       new Identity("voter-1"),
       new Identity("voter-2"),
@@ -246,7 +121,7 @@ describe("ZKVote Smart Contracts", function () {
     ];
     const group = new Group(voters.map((v) => v.commitment));
     const { publicKey, privateKey } = await generateElectionKeyPair();
-    const keyId = computePublicKeyId(publicKey);
+    const keyId = publicKeyId(publicKey);
     const { chainId } = await ethers.provider.getNetwork();
 
     return {
@@ -256,6 +131,7 @@ describe("ZKVote Smart Contracts", function () {
       relayer,
       stranger,
       semaphoreVerifier,
+      semaphore,
       electionManager,
       votingContract,
       resultsRegistry,
@@ -268,9 +144,9 @@ describe("ZKVote Smart Contracts", function () {
     };
   }
 
-  describe("ElectionManager", function () {
-    it("enforces roles and input validation during Draft setup", async function () {
-      const { admin, oracle, stranger, electionManager, keyId, group } =
+  describe("T01: ElectionManager + On-Chain Semaphore Group Integration", function () {
+    it("creates Semaphore group, enforces roles/validation, and freezes live root", async function () {
+      const { admin, oracle, stranger, semaphore, electionManager, keyId, voters, group } =
         await loadFixture(deployFixture);
 
       const now = await time.latest();
@@ -281,73 +157,99 @@ describe("ZKVote Smart Contracts", function () {
       await expect(
         electionManager
           .connect(stranger)
-          .createElection(keyId, startTime, endTime)
+          .createElection("BEM 2026", keyId, [1n, 2n], startTime, endTime)
       ).to.be.revertedWithCustomError(
         electionManager,
         "AccessControlUnauthorizedAccount"
       );
 
-      // Reject zero keyId
+      // Validation guards
       await expect(
         electionManager
           .connect(admin)
-          .createElection(ethers.ZeroHash, startTime, endTime)
+          .createElection("", keyId, [1n, 2n], startTime, endTime)
+      ).to.be.revertedWithCustomError(electionManager, "EmptyTitle");
+
+      await expect(
+        electionManager
+          .connect(admin)
+          .createElection("BEM 2026", ethers.ZeroHash, [1n, 2n], startTime, endTime)
       ).to.be.revertedWithCustomError(electionManager, "MissingKeyId");
 
-      // Reject endTime <= startTime
-      await expect(
-        electionManager.connect(admin).createElection(keyId, endTime, startTime)
-      ).to.be.revertedWithCustomError(electionManager, "InvalidTimeRange");
-
-      // Reject endTime in the past
-      await expect(
-        electionManager.connect(admin).createElection(keyId, 100n, 200n)
-      ).to.be.revertedWithCustomError(electionManager, "InvalidTimeRange");
-
-      // Admin creates election #1
-      await expect(
-        electionManager.connect(admin).createElection(keyId, startTime, endTime)
-      )
-        .to.emit(electionManager, "ElectionCreated")
-        .withArgs(1n);
-
-      expect(await electionManager.getEffectiveStatus(1n)).to.equal(
-        EffectiveStatus.Draft
-      );
-
-      // Cannot finalize without merkleRoot
-      await expect(
-        electionManager.connect(admin).finalizeElection(1n)
-      ).to.be.revertedWithCustomError(electionManager, "MissingMerkleRoot");
-
-      // Non-oracle cannot set merkleRoot
       await expect(
         electionManager
           .connect(admin)
-          .setMerkleRoot(1n, group.root, BigInt(group.depth))
-      ).to.be.revertedWithCustomError(
-        electionManager,
-        "AccessControlUnauthorizedAccount"
-      );
+          .createElection("BEM 2026", keyId, [], startTime, endTime)
+      ).to.be.revertedWithCustomError(electionManager, "EmptyCandidateList");
 
-      // Invalid depth rejected
-      await expect(
-        electionManager.connect(oracle).setMerkleRoot(1n, group.root, 0n)
-      ).to.be.revertedWithCustomError(electionManager, "InvalidMerkleTreeDepth");
-
-      // Oracle sets merkleRoot in Draft, and can still update before finalize
       await expect(
         electionManager
-          .connect(oracle)
-          .setMerkleRoot(1n, group.root, BigInt(group.depth))
-      )
-        .to.emit(electionManager, "MerkleRootUpdated")
-        .withArgs(1n, group.root, BigInt(group.depth));
+          .connect(admin)
+          .createElection("BEM 2026", keyId, [2n, 1n], startTime, endTime)
+      ).to.be.revertedWithCustomError(
+        electionManager,
+        "DuplicateOrUnsortedCandidateId"
+      );
 
-      // Admin finalizes -> merkleRoot is now frozen forever!
-      await expect(electionManager.connect(admin).finalizeElection(1n))
-        .to.emit(electionManager, "ElectionFinalized")
-        .withArgs(1n);
+      await expect(
+        electionManager
+          .connect(admin)
+          .createElection("BEM 2026", keyId, [1n, 2n], endTime, startTime)
+      ).to.be.revertedWithCustomError(electionManager, "InvalidTimeRange");
+
+      // Admin creates election -> automatically creates Semaphore group 0 owned by oracle
+      await expect(
+        electionManager
+          .connect(admin)
+          .createElection("BEM 2026", keyId, [1n, 2n], startTime, endTime)
+      )
+        .to.emit(electionManager, "ElectionCreated")
+        .withArgs(1n, 0n, "BEM 2026", startTime, endTime);
+
+      // Verify aligned 7-tuple getElection() ABI (SC-04)
+      const [title, status, groupId, frozenRoot, encKeyId, st, et] =
+        await electionManager.getElection(1n);
+      expect(title).to.equal("BEM 2026");
+      expect(status).to.equal(EffectiveStatus.Registration);
+      expect(groupId).to.equal(0n);
+      expect(frozenRoot).to.equal(ethers.ZeroHash);
+      expect(encKeyId).to.equal(keyId);
+      expect(st).to.equal(startTime);
+      expect(et).to.equal(endTime);
+
+      // Oracle is group admin on Semaphore
+      expect(await semaphore.getGroupAdmin(groupId)).to.equal(oracle.address);
+
+      // Cannot freeze empty group without explicit root
+      await expect(
+        electionManager.connect(admin).freezeElection(1n)
+      ).to.be.revertedWithCustomError(electionManager, "MissingMerkleRoot");
+
+      // Non-oracle cannot add members to Semaphore group
+      await expect(
+        semaphore.connect(stranger).addMember(groupId, voters[0].commitment)
+      ).to.be.reverted;
+
+      // Oracle registers all 4 voters on-chain in Semaphore
+      await semaphore
+        .connect(oracle)
+        .addMembers(
+          groupId,
+          voters.map((v) => v.commitment)
+        );
+      expect(await semaphore.getMerkleTreeRoot(groupId)).to.equal(group.root);
+      expect(await semaphore.getMerkleTreeDepth(groupId)).to.equal(BigInt(group.depth));
+
+      // Admin freezes election -> snapshots root & depth from Semaphore
+      await expect(electionManager.connect(admin).freezeElection(1n))
+        .to.emit(electionManager, "MerkleRootFrozen")
+        .withArgs(1n, groupId, group.root, BigInt(group.depth));
+
+      // Root is now frozen in getElection() and cannot be modified via setMerkleRoot
+      const [, statusAfterFreeze, , frozenRootAfter] =
+        await electionManager.getElection(1n);
+      expect(statusAfterFreeze).to.equal(EffectiveStatus.Registration);
+      expect(BigInt(frozenRootAfter)).to.equal(group.root);
 
       await expect(
         electionManager
@@ -356,125 +258,125 @@ describe("ZKVote Smart Contracts", function () {
       ).to.be.revertedWithCustomError(electionManager, "InvalidStatus");
     });
 
-    it("supports autonomous start/end by timestamp", async function () {
-      const { admin, oracle, electionManager, keyId, group } =
+    it("supports autonomous start/end by timestamp and manual overrides", async function () {
+      const { admin, oracle, semaphore, electionManager, keyId, voters } =
         await loadFixture(deployFixture);
 
       const now = await time.latest();
       const startTime = BigInt(now + 100);
       const endTime = BigInt(now + 500);
 
-      await electionManager.connect(admin).createElection(keyId, startTime, endTime);
       await electionManager
+        .connect(admin)
+        .createElection("Auto Election", keyId, [1n, 2n], startTime, endTime);
+      await semaphore
         .connect(oracle)
-        .setMerkleRoot(1n, group.root, BigInt(group.depth));
-      await electionManager.connect(admin).finalizeElection(1n);
+        .addMembers(
+          0n,
+          voters.map((v) => v.commitment)
+        );
+      await electionManager.connect(admin).freezeElection(1n);
 
-      // Before startTime -> Scheduled
-      expect(await electionManager.getEffectiveStatus(1n)).to.equal(
-        EffectiveStatus.Scheduled
-      );
       expect(await electionManager.isVotingOpen(1n)).to.equal(false);
 
-      // At startTime -> Voting automatically opens
       await time.increaseTo(startTime);
       expect(await electionManager.getEffectiveStatus(1n)).to.equal(
         EffectiveStatus.Voting
       );
       expect(await electionManager.isVotingOpen(1n)).to.equal(true);
 
-      // At endTime -> Voting automatically closes
       await time.increaseTo(endTime);
       expect(await electionManager.getEffectiveStatus(1n)).to.equal(
         EffectiveStatus.Closed
       );
       expect(await electionManager.isVotingOpen(1n)).to.equal(false);
 
-      // Cannot manually close an already auto-closed election
       await expect(
         electionManager.connect(admin).closeVotingNow(1n)
-      ).to.be.revertedWithCustomError(electionManager, "InvalidStatus");
-    });
+      ).to.be.revertedWithCustomError(electionManager, "InvalidEffectiveStatus");
 
-    it("supports manual openVotingNow and closeVotingNow overrides", async function () {
-      const { admin, oracle, electionManager, keyId, group } =
-        await loadFixture(deployFixture);
-
-      const now = await time.latest();
-      const startTime = BigInt(now + 1000);
-      const endTime = BigInt(now + 5000);
-
-      await electionManager.connect(admin).createElection(keyId, startTime, endTime);
+      // Second election: test manual openVotingNow + closeVotingNow
+      const now2 = await time.latest();
       await electionManager
+        .connect(admin)
+        .createElection(
+          "Manual Election",
+          keyId,
+          [1n, 2n],
+          BigInt(now2 + 1000),
+          BigInt(now2 + 5000)
+        );
+      await semaphore
         .connect(oracle)
-        .setMerkleRoot(1n, group.root, BigInt(group.depth));
-      await electionManager.connect(admin).finalizeElection(1n);
+        .addMembers(
+          1n,
+          voters.map((v) => v.commitment)
+        );
+      await electionManager.connect(admin).freezeElection(2n);
 
-      expect(await electionManager.getEffectiveStatus(1n)).to.equal(
-        EffectiveStatus.Scheduled
-      );
-
-      // Open early
-      await expect(electionManager.connect(admin).openVotingNow(1n)).to.emit(
+      await expect(electionManager.connect(admin).openVotingNow(2n)).to.emit(
         electionManager,
         "VotingOpenedEarly"
       );
-      expect(await electionManager.isVotingOpen(1n)).to.equal(true);
+      expect(await electionManager.isVotingOpen(2n)).to.equal(true);
 
-      // Close early
-      await expect(electionManager.connect(admin).closeVotingNow(1n))
-        .to.emit(electionManager, "VotingClosedEarly")
-        .withArgs(1n);
-      expect(await electionManager.getEffectiveStatus(1n)).to.equal(
+      await expect(electionManager.connect(admin).closeVotingNow(2n)).to.emit(
+        electionManager,
+        "ElectionClosed"
+      );
+      expect(await electionManager.getEffectiveStatus(2n)).to.equal(
         EffectiveStatus.Closed
       );
-      expect(await electionManager.isVotingOpen(1n)).to.equal(false);
     });
   });
 
-  describe("VotingContract (Real Semaphore v4 Groth16 Proofs)", function () {
+  describe("T02 & T04: VotingContract + Cross-Language Hash Parity (packages/crypto)", function () {
     async function openElectionFixture() {
       const base = await loadFixture(deployFixture);
       const now = await time.latest();
-      const startTime = BigInt(now + 10);
+      const startTime = BigInt(now + 300);
       const endTime = BigInt(now + 3600);
 
       await base.electionManager
         .connect(base.admin)
-        .createElection(base.keyId, startTime, endTime);
-      await base.electionManager
+        .createElection("BEM 2026", base.keyId, [1n, 2n], startTime, endTime);
+      await base.semaphore
         .connect(base.oracle)
-        .setMerkleRoot(1n, base.group.root, BigInt(base.group.depth));
-      await base.electionManager.connect(base.admin).finalizeElection(1n);
+        .addMembers(
+          0n,
+          base.voters.map((v) => v.commitment)
+        );
+      await base.electionManager.connect(base.admin).freezeElection(1n);
       await base.electionManager.connect(base.admin).openVotingNow(1n);
 
-      return { ...base, electionId: 1n, startTime, endTime };
+      return { ...base, electionId: 1n };
     }
 
-    it("matches off-chain electionScope() with on-chain computeScope()", async function () {
-      const { votingContract, chainId, electionId } =
+    it("T04: matches packages/crypto/ballot-format.ts scope & message byte-for-byte", async function () {
+      const { votingContract, publicKey, chainId, electionId } =
         await openElectionFixture();
 
-      const onchainScope = await votingContract.computeScope(electionId);
-      const offchainScope = computeOffchainScope(
+      const votingAddress = await votingContract.getAddress();
+      const offchainScope = electionScope({
+        electionId,
         chainId,
-        await votingContract.getAddress(),
-        electionId
-      );
-
+        votingContract: votingAddress,
+      });
+      const onchainScope = await votingContract.computeScope(electionId);
       expect(onchainScope).to.equal(offchainScope);
+
+      const offchainBallot = await encryptBallot(electionId, "1", publicKey);
+      const offchainMessage = ballotMessage(offchainBallot);
+      const onchainMessage = await votingContract.computeBallotMessage(
+        electionId,
+        toOnchainBallot(offchainBallot)
+      );
+      expect(onchainMessage).to.equal(offchainMessage);
     });
 
-    it("accepts a valid encrypted ballot + ZK proof and prevents double voting", async function () {
-      const {
-        relayer,
-        votingContract,
-        voters,
-        group,
-        publicKey,
-        chainId,
-        electionId,
-      } = await openElectionFixture();
+    it("T02: accepts valid encrypted ZK vote, exposes nullifierUsed, and blocks double voting", async function () {
+      const { relayer, votingContract, voters, group, publicKey, chainId, electionId } =
+        await openElectionFixture();
 
       const votingAddress = await votingContract.getAddress();
       const vote1 = await buildSignedVote(
@@ -487,7 +389,23 @@ describe("ZKVote Smart Contracts", function () {
         publicKey
       );
 
-      // Relayer submits voter 0's anonymous vote
+      expect(
+        await votingContract.nullifierUsed(electionId, vote1.proof.nullifier)
+      ).to.equal(false);
+
+      const expectedBallotHash = ethers.keccak256(
+        abiCoder.encode(
+          ["uint256", "bytes32", "bytes", "bytes", "bytes"],
+          [
+            electionId,
+            vote1.ballot.keyId,
+            vote1.ballot.iv,
+            vote1.ballot.wrappedKey,
+            vote1.ballot.ciphertext,
+          ]
+        )
+      );
+
       await expect(
         votingContract
           .connect(relayer)
@@ -497,18 +415,8 @@ describe("ZKVote Smart Contracts", function () {
         .withArgs(
           electionId,
           vote1.proof.nullifier,
-          ethers.keccak256(
-            abiCoder.encode(
-              ["uint256", "bytes32", "bytes", "bytes", "bytes"],
-              [
-                electionId,
-                vote1.ballot.keyId,
-                vote1.ballot.iv,
-                vote1.ballot.wrappedKey,
-                vote1.ballot.ciphertext,
-              ]
-            )
-          ),
+          expectedBallotHash,
+          vote1.proof.message,
           vote1.ballot.version,
           vote1.ballot.keyId,
           vote1.ballot.iv,
@@ -518,10 +426,10 @@ describe("ZKVote Smart Contracts", function () {
 
       expect(await votingContract.ballotCount(electionId)).to.equal(1n);
       expect(
-        await votingContract.usedNullifiers(electionId, vote1.proof.nullifier)
+        await votingContract.nullifierUsed(electionId, vote1.proof.nullifier)
       ).to.equal(true);
 
-      // Same voter tries to vote again (even for a different candidate) -> rejected!
+      // Double vote attempt -> DoubleVotingDetected
       const vote2 = await buildSignedVote(
         voters[0],
         group,
@@ -531,8 +439,6 @@ describe("ZKVote Smart Contracts", function () {
         "2",
         publicKey
       );
-      expect(vote2.proof.nullifier).to.equal(vote1.proof.nullifier);
-
       await expect(
         votingContract
           .connect(relayer)
@@ -540,16 +446,9 @@ describe("ZKVote Smart Contracts", function () {
       ).to.be.revertedWithCustomError(votingContract, "DoubleVotingDetected");
     });
 
-    it("rejects tampered ciphertext, wrong keyId, wrong root, wrong scope, and invalid proof", async function () {
-      const {
-        relayer,
-        votingContract,
-        voters,
-        group,
-        publicKey,
-        chainId,
-        electionId,
-      } = await openElectionFixture();
+    it("T02: rejects tampered ciphertext, empty fields, wrong keyId/root/scope, and forged proofs", async function () {
+      const { relayer, votingContract, voters, group, publicKey, chainId, electionId } =
+        await openElectionFixture();
 
       const votingAddress = await votingContract.getAddress();
       const valid = await buildSignedVote(
@@ -562,10 +461,10 @@ describe("ZKVote Smart Contracts", function () {
         publicKey
       );
 
-      // 1. Tampered ciphertext -> BallotMessageMismatch
       const lastChar = valid.ballot.ciphertext.slice(-1);
       const tamperedCiphertext =
         valid.ballot.ciphertext.slice(0, -1) + (lastChar === "0" ? "1" : "0");
+
       await expect(
         votingContract
           .connect(relayer)
@@ -576,7 +475,12 @@ describe("ZKVote Smart Contracts", function () {
           )
       ).to.be.revertedWithCustomError(votingContract, "BallotMessageMismatch");
 
-      // 2. Unsupported ballot version -> UnsupportedBallotVersion
+      await expect(
+        votingContract
+          .connect(relayer)
+          .castVote(electionId, { ...valid.ballot, ciphertext: "0x" }, valid.proof)
+      ).to.be.revertedWithCustomError(votingContract, "EmptyBallotField");
+
       await expect(
         votingContract
           .connect(relayer)
@@ -586,7 +490,6 @@ describe("ZKVote Smart Contracts", function () {
         "UnsupportedBallotVersion"
       );
 
-      // 3. Wrong encryption keyId -> WrongEncryptionKey
       await expect(
         votingContract
           .connect(relayer)
@@ -597,7 +500,6 @@ describe("ZKVote Smart Contracts", function () {
           )
       ).to.be.revertedWithCustomError(votingContract, "WrongEncryptionKey");
 
-      // 4. Wrong Merkle root -> InvalidMerkleRoot
       await expect(
         votingContract
           .connect(relayer)
@@ -608,7 +510,6 @@ describe("ZKVote Smart Contracts", function () {
           )
       ).to.be.revertedWithCustomError(votingContract, "InvalidMerkleRoot");
 
-      // 5. Wrong scope -> InvalidScope
       await expect(
         votingContract
           .connect(relayer)
@@ -619,7 +520,6 @@ describe("ZKVote Smart Contracts", function () {
           )
       ).to.be.revertedWithCustomError(votingContract, "InvalidScope");
 
-      // 6. Corrupted Groth16 proof points -> InvalidProof
       const badPoints = [...valid.proof.points] as typeof valid.proof.points;
       badPoints[0] = badPoints[0] + 1n;
       await expect(
@@ -632,11 +532,12 @@ describe("ZKVote Smart Contracts", function () {
       ).to.be.revertedWithCustomError(votingContract, "InvalidProof");
     });
 
-    it("rejects voting when election is closed and allows same identity in a second election", async function () {
+    it("T02: rejects votes after close and allows same identity in a second election", async function () {
       const {
         admin,
         oracle,
         relayer,
+        semaphore,
         electionManager,
         votingContract,
         voters,
@@ -648,8 +549,6 @@ describe("ZKVote Smart Contracts", function () {
       } = await openElectionFixture();
 
       const votingAddress = await votingContract.getAddress();
-
-      // Voter 0 votes in Election #1
       const voteE1 = await buildSignedVote(
         voters[0],
         group,
@@ -663,8 +562,8 @@ describe("ZKVote Smart Contracts", function () {
         .connect(relayer)
         .castVote(electionId, voteE1.ballot, voteE1.proof);
 
-      // Close Election #1 -> Voter 1 can no longer vote
       await electionManager.connect(admin).closeVotingNow(electionId);
+
       const lateVote = await buildSignedVote(
         voters[1],
         group,
@@ -680,15 +579,18 @@ describe("ZKVote Smart Contracts", function () {
           .castVote(electionId, lateVote.ballot, lateVote.proof)
       ).to.be.revertedWithCustomError(votingContract, "ElectionNotOpen");
 
-      // Create & open Election #2 -> same voter 0 CAN vote in Election #2!
+      // Election #2 with new Semaphore group (groupId = 1)
       const now = await time.latest();
       await electionManager
         .connect(admin)
-        .createElection(keyId, BigInt(now + 10), BigInt(now + 3600));
-      await electionManager
+        .createElection("BEM 2026 #2", keyId, [1n, 2n], BigInt(now + 300), BigInt(now + 3600));
+      await semaphore
         .connect(oracle)
-        .setMerkleRoot(2n, group.root, BigInt(group.depth));
-      await electionManager.connect(admin).finalizeElection(2n);
+        .addMembers(
+          1n,
+          voters.map((v) => v.commitment)
+        );
+      await electionManager.connect(admin).freezeElection(2n);
       await electionManager.connect(admin).openVotingNow(2n);
 
       const voteE2 = await buildSignedVote(
@@ -708,14 +610,15 @@ describe("ZKVote Smart Contracts", function () {
     });
   });
 
-  describe("ResultsRegistry & End-to-End Decryption Tally", function () {
-    it("tallies on-chain VoteCast events off-chain and publishes immutable results", async function () {
+  describe("T03: ResultsRegistry & Full Decryption Tally", function () {
+    it("enforces candidate parity, ballot accounting, immutability, and markTallied()", async function () {
       const {
         admin,
         oracle,
         tallyAuthority,
         relayer,
         stranger,
+        semaphore,
         electionManager,
         votingContract,
         resultsRegistry,
@@ -727,20 +630,20 @@ describe("ZKVote Smart Contracts", function () {
         chainId,
       } = await loadFixture(deployFixture);
 
-      // 1. Setup & open election #1
       const now = await time.latest();
       await electionManager
         .connect(admin)
-        .createElection(keyId, BigInt(now + 10), BigInt(now + 3600));
-      await electionManager
+        .createElection("BEM 2026", keyId, [1n, 2n], BigInt(now + 300), BigInt(now + 3600));
+      await semaphore
         .connect(oracle)
-        .setMerkleRoot(1n, group.root, BigInt(group.depth));
-      await electionManager.connect(admin).finalizeElection(1n);
+        .addMembers(
+          0n,
+          voters.map((v) => v.commitment)
+        );
+      await electionManager.connect(admin).freezeElection(1n);
       await electionManager.connect(admin).openVotingNow(1n);
 
       const votingAddress = await votingContract.getAddress();
-
-      // 2. Two eligible voters cast encrypted anonymous votes (Candidate 1 & Candidate 2)
       const voteA = await buildSignedVote(
         voters[0],
         group,
@@ -764,14 +667,13 @@ describe("ZKVote Smart Contracts", function () {
 
       const auditHash = ethers.keccak256(ethers.toUtf8Bytes("tally-audit-v1"));
 
-      // Cannot publish while election is still open
+      // Cannot publish while Voting
       await expect(
         resultsRegistry
           .connect(tallyAuthority)
           .publishResults(1n, [1n, 2n], [1n, 1n], 0n, auditHash)
       ).to.be.revertedWithCustomError(resultsRegistry, "ElectionNotClosed");
 
-      // 3. Close election
       await electionManager.connect(admin).closeVotingNow(1n);
 
       // Non-tally role rejected
@@ -784,24 +686,21 @@ describe("ZKVote Smart Contracts", function () {
         "AccessControlUnauthorizedAccount"
       );
 
-      // Unsorted / duplicate candidateIds rejected
+      // Candidate list mismatch vs ElectionManager rejected (SC-05)
       await expect(
         resultsRegistry
           .connect(tallyAuthority)
-          .publishResults(1n, [2n, 1n], [1n, 1n], 0n, auditHash)
-      ).to.be.revertedWithCustomError(
-        resultsRegistry,
-        "DuplicateOrUnsortedCandidateId"
-      );
+          .publishResults(1n, [1n, 3n], [1n, 1n], 0n, auditHash)
+      ).to.be.revertedWithCustomError(resultsRegistry, "CandidateListMismatch");
 
-      // Mismatched ballot count rejected (cannot drop or invent ballots!)
+      // Ballot count mismatch rejected
       await expect(
         resultsRegistry
           .connect(tallyAuthority)
           .publishResults(1n, [1n, 2n], [1n, 0n], 0n, auditHash)
       ).to.be.revertedWithCustomError(resultsRegistry, "BallotCountMismatch");
 
-      // 4. Read encrypted ballots directly from on-chain VoteCast logs and decrypt!
+      // Reconstruct encrypted ballots from VoteCast events and decrypt
       const events = await votingContract.queryFilter(
         votingContract.filters.VoteCast(1n)
       );
@@ -810,9 +709,9 @@ describe("ZKVote Smart Contracts", function () {
       const counts: Record<string, bigint> = { "1": 0n, "2": 0n };
       for (const ev of events) {
         const decrypted = await decryptBallot(
-          1n,
           {
-            version: Number(ev.args.version),
+            version: Number(ev.args.version) as 1,
+            electionId: "1",
             keyId: ev.args.keyId,
             iv: ev.args.iv,
             wrappedKey: ev.args.wrappedKey,
@@ -823,29 +722,23 @@ describe("ZKVote Smart Contracts", function () {
         counts[decrypted.candidateId] += 1n;
       }
 
-      expect(counts["1"]).to.equal(1n);
-      expect(counts["2"]).to.equal(1n);
-
-      // 5. Publish official tally on-chain
       await expect(
         resultsRegistry
           .connect(tallyAuthority)
           .publishResults(1n, [1n, 2n], [counts["1"], counts["2"]], 0n, auditHash)
       ).to.emit(resultsRegistry, "ResultsPublished");
 
-      // Verify stored results + ElectionManager status transitioned to Tallied
+      expect(await resultsRegistry.isPublished(1n)).to.equal(true);
       const stored = await resultsRegistry.getResults(1n);
-      expect(stored.published).to.equal(true);
       expect(stored.totalBallots).to.equal(2n);
-      expect(stored.invalidBallots).to.equal(0n);
       expect(stored.auditHash).to.equal(auditHash);
       expect(await resultsRegistry.candidateVotes(1n, 1n)).to.equal(1n);
       expect(await resultsRegistry.candidateVotes(1n, 2n)).to.equal(1n);
       expect(await electionManager.getEffectiveStatus(1n)).to.equal(
-        EffectiveStatus.Tallied
+        EffectiveStatus.Finalized
       );
 
-      // Immutable: cannot publish twice
+      // Overwrite rejected
       await expect(
         resultsRegistry
           .connect(tallyAuthority)

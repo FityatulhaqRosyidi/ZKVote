@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { ElectionStatus, Prisma, RelayerTxStatus } from '@prisma/client';
 import { keccak256, toUtf8Bytes } from 'ethers';
-import { Hex, hexToString } from 'viem';
+import { Hex } from 'viem';
 import { BallotEnvelope, ballotMessage } from '@zkvote/crypto/ballot-format';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -273,15 +273,21 @@ export class TallyService {
       }
     }
 
-    // 6. Publikasikan hasil ke ResultsRegistry.publishResult(...) di blockchain jika belum terpublikasi
+    // 6. Publikasikan hasil ke ResultsRegistry.publishResults(...) di blockchain jika belum terpublikasi
     if (
       !dto.skipOnChainPublish &&
       !publishedTxHash &&
       !existingOnChainResult?.published
     ) {
+      const sortedCandidateIds = [...candidateIds].sort((a, b) => {
+        const diff = BigInt(a) - BigInt(b);
+        return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+      });
       publishedTxHash = await this.publishResultOnChain(
         electionId,
-        candidateIds.map((id) => BigInt(counts[id] ?? 0)),
+        sortedCandidateIds.map((id) => BigInt(id)),
+        sortedCandidateIds.map((id) => BigInt(counts[id] ?? 0)),
+        BigInt(invalidBallots),
         auditBundleHash,
       );
     }
@@ -455,10 +461,14 @@ export class TallyService {
         )
         .map((log) => {
           const nullifierStr = log.args.nullifier!.toString();
-          const rawHex = log.args.encryptedBallot as Hex;
-          const parsedBallot = JSON.parse(
-            hexToString(rawHex),
-          ) as BallotEnvelope;
+          const parsedBallot: BallotEnvelope = {
+            version: Number(log.args.version ?? 1) as 1,
+            electionId: String(electionId),
+            keyId: log.args.keyId as string,
+            iv: log.args.iv as string,
+            wrappedKey: log.args.wrappedKey as string,
+            ciphertext: log.args.ciphertext as string,
+          };
 
           return {
             nullifier: nullifierStr,
@@ -499,7 +509,9 @@ export class TallyService {
 
   private async publishResultOnChain(
     electionId: number,
+    candidateIds: bigint[],
     candidateCounts: bigint[],
+    invalidBallots: bigint,
     auditBundleHash: Hex,
   ): Promise<Hex> {
     const publicClient = this.blockchainService.getPublicClient();
@@ -513,8 +525,14 @@ export class TallyService {
         chain: this.blockchainService.getChain(),
         address: resultsRegistry,
         abi: RESULTS_REGISTRY_ABI,
-        functionName: 'publishResult',
-        args: [BigInt(electionId), candidateCounts, auditBundleHash],
+        functionName: 'publishResults',
+        args: [
+          BigInt(electionId),
+          candidateIds,
+          candidateCounts,
+          invalidBallots,
+          auditBundleHash,
+        ],
       });
 
       const receipt = await publicClient.waitForTransactionReceipt({
@@ -523,7 +541,7 @@ export class TallyService {
 
       if (receipt.status === 'reverted') {
         throw new Error(
-          `Transaksi publishResult (${txHash}) reverted di ResultsRegistry`,
+          `Transaksi publishResults (${txHash}) reverted di ResultsRegistry`,
         );
       }
 

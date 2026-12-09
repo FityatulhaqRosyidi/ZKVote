@@ -1,0 +1,74 @@
+name: ZKVote CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  smart-contracts:
+    name: Smart Contracts (Compile & Hardhat Tests T01-T04)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: smart-contract
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: smart-contract/package-lock.json
+      - run: npm ci
+      - run: CI=true npx hardhat compile
+      - run: CI=true npx hardhat test
+
+  crypto-and-semaphore:
+    name: Off-chain Crypto & Semaphore Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm run test:crypto
+      - run: npm ci --prefix tests/semaphore
+      - run: npm test --prefix tests/semaphore
+
+  backend:
+    name: Backend Build & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run prisma:generate
+      - run: npm run build
+      - run: npm test -- --runInBand
+      - run: npm run test:e2e -- --runInBand
+
+  oracle:
+    name: Oracle Typecheck & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: oracle
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: oracle/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test

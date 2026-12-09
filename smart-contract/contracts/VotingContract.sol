@@ -5,8 +5,9 @@ import {ISemaphoreVerifier} from "@semaphore-protocol/contracts/interfaces/ISema
 import {ElectionManager} from "./ElectionManager.sol";
 
 contract VotingContract {
-    // match packages/crypto/ballot-format.ts
-    uint256 public constant SNARK_FIELD = 21888242871839275222246405745257275088696311157297823662689037894645226208583;
+    // Matches packages/crypto/ballot-format.ts
+    uint256 public constant SNARK_FIELD =
+        21888242871839275222246405745257275088696311157297823662689037894645226208583;
     uint8 public constant BALLOT_VERSION = 1;
 
     ElectionManager public immutable electionManager;
@@ -35,6 +36,7 @@ contract VotingContract {
     error ZeroAddress();
     error ElectionNotOpen(uint256 electionId);
     error UnsupportedBallotVersion(uint8 version);
+    error EmptyBallotField();
     error WrongEncryptionKey(uint256 electionId, bytes32 keyId);
     error InvalidMerkleRoot(uint256 electionId, uint256 merkleRoot);
     error InvalidMerkleTreeDepth(uint256 electionId, uint256 merkleTreeDepth);
@@ -43,10 +45,12 @@ contract VotingContract {
     error DoubleVotingDetected(uint256 electionId, uint256 nullifier);
     error InvalidProof(uint256 electionId);
 
+    /// @dev Emits full encrypted BallotEnvelope permanently on-chain for verifiable off-chain tally & audit.
     event VoteCast(
         uint256 indexed electionId,
         uint256 indexed nullifier,
         bytes32 ballotHash,
+        uint256 message,
         uint8 version,
         bytes32 keyId,
         bytes iv,
@@ -63,43 +67,87 @@ contract VotingContract {
     }
 
     function computeScope(uint256 electionId) public view returns (uint256) {
-        return uint256(keccak256(abi.encode("EVOTING_SCOPE_V1", block.chainid, address(this), electionId))) % SNARK_FIELD;
+        return
+            uint256(
+                keccak256(abi.encode("EVOTING_SCOPE_V1", block.chainid, address(this), electionId))
+            ) % SNARK_FIELD;
     }
 
-    function computeBallotMessage(uint256 electionId, BallotEnvelope calldata ballot) private pure returns (uint256) {
-        return uint256(keccak256(abi.encode(electionId, ballot.keyId, ballot.iv, ballot.wrappedKey, ballot.ciphertext))) % SNARK_FIELD;
+    function computeBallotMessage(
+        uint256 electionId,
+        BallotEnvelope calldata ballot
+    ) public pure returns (uint256) {
+        return
+            uint256(
+                keccak256(
+                    abi.encode(
+                        electionId,
+                        ballot.keyId,
+                        ballot.iv,
+                        ballot.wrappedKey,
+                        ballot.ciphertext
+                    )
+                )
+            ) % SNARK_FIELD;
+    }
+
+    /// @notice Alias matching backend RelayerService ABI.
+    function nullifierUsed(uint256 electionId, uint256 nullifier) external view returns (bool) {
+        return usedNullifiers[electionId][nullifier];
     }
 
     function _hash(uint256 value) private pure returns (uint256) {
         return uint256(keccak256(abi.encodePacked(value))) >> 8;
     }
 
-    function castVote(uint256 electionId, BallotEnvelope calldata ballot, SemaphoreProof calldata proof) external {
+    function _verifyProof(SemaphoreProof calldata proof) private view returns (bool) {
+        return
+            semaphoreVerifier.verifyProof(
+                [proof.points[0], proof.points[1]],
+                [[proof.points[2], proof.points[3]], [proof.points[4], proof.points[5]]],
+                [proof.points[6], proof.points[7]],
+                [proof.merkleTreeRoot, proof.nullifier, _hash(proof.message), _hash(proof.scope)],
+                proof.merkleTreeDepth
+            );
+    }
+
+    function castVote(
+        uint256 electionId,
+        BallotEnvelope calldata ballot,
+        SemaphoreProof calldata proof
+    ) external {
         if (!electionManager.isVotingOpen(electionId)) {
             revert ElectionNotOpen(electionId);
         }
 
-        ElectionManager.Election memory election = electionManager.getElection(electionId);
-
         if (ballot.version != BALLOT_VERSION) {
             revert UnsupportedBallotVersion(ballot.version);
         }
-        if (ballot.keyId != election.keyId) {
-            revert WrongEncryptionKey(electionId, ballot.keyId);
-        }
-        if (proof.merkleTreeRoot != election.merkleRoot) {
-            revert InvalidMerkleRoot(electionId, proof.merkleTreeRoot);
-        }
-        if (proof.merkleTreeDepth != election.merkleTreeDepth) {
-            revert InvalidMerkleTreeDepth(electionId, proof.merkleTreeDepth);
+        if (ballot.iv.length == 0 || ballot.wrappedKey.length == 0 || ballot.ciphertext.length == 0) {
+            revert EmptyBallotField();
         }
 
-        uint256 expectedScope = computeScope(electionId);
-        if (proof.scope != expectedScope) {
+        {
+            ElectionManager.ElectionDetails memory election = electionManager.getElectionDetails(electionId);
+            if (ballot.keyId != election.keyId) {
+                revert WrongEncryptionKey(electionId, ballot.keyId);
+            }
+            if (proof.merkleTreeRoot != election.merkleRoot) {
+                revert InvalidMerkleRoot(electionId, proof.merkleTreeRoot);
+            }
+            if (proof.merkleTreeDepth != election.merkleTreeDepth) {
+                revert InvalidMerkleTreeDepth(electionId, proof.merkleTreeDepth);
+            }
+        }
+
+        if (proof.scope != computeScope(electionId)) {
             revert InvalidScope(electionId, proof.scope);
         }
 
-        uint256 expectedMessage = computeBallotMessage(electionId, ballot);
+        bytes32 ballotHash = keccak256(
+            abi.encode(electionId, ballot.keyId, ballot.iv, ballot.wrappedKey, ballot.ciphertext)
+        );
+        uint256 expectedMessage = uint256(ballotHash) % SNARK_FIELD;
         if (proof.message != expectedMessage) {
             revert BallotMessageMismatch(electionId, proof.message);
         }
@@ -108,15 +156,7 @@ contract VotingContract {
             revert DoubleVotingDetected(electionId, proof.nullifier);
         }
 
-        bool isValidProof = semaphoreVerifier.verifyProof(
-            [proof.points[0], proof.points[1]],
-            [[proof.points[2], proof.points[3]], [proof.points[4], proof.points[5]]],
-            [proof.points[6], proof.points[7]],
-            [proof.merkleTreeRoot, proof.nullifier, _hash(proof.message), _hash(proof.scope)],
-            proof.merkleTreeDepth
-        );
-
-        if (!isValidProof) {
+        if (!_verifyProof(proof)) {
             revert InvalidProof(electionId);
         }
 
@@ -126,7 +166,8 @@ contract VotingContract {
         emit VoteCast(
             electionId,
             proof.nullifier,
-            keccak256(abi.encode(electionId, ballot.keyId, ballot.iv, ballot.wrappedKey, ballot.ciphertext)),
+            ballotHash,
+            expectedMessage,
             ballot.version,
             ballot.keyId,
             ballot.iv,

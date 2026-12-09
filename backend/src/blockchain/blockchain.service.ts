@@ -31,15 +31,15 @@ export const SEMAPHORE_ABI = parseAbi([
 ]);
 
 export const VOTING_CONTRACT_ABI = parseAbi([
-  'function castVote(uint256 electionId, bytes encryptedBallot, uint256 merkleTreeDepth, uint256 merkleTreeRoot, uint256 nullifier, uint256 message, uint256 scope, uint256[8] points) external',
+  'function castVote(uint256 electionId, (uint8 version, bytes32 keyId, bytes iv, bytes wrappedKey, bytes ciphertext) ballot, (uint256 merkleTreeDepth, uint256 merkleTreeRoot, uint256 nullifier, uint256 message, uint256 scope, uint256[8] points) proof) external',
   'function nullifierUsed(uint256 electionId, uint256 nullifier) view returns (bool)',
-  'event VoteCast(uint256 indexed electionId, uint256 indexed nullifier, bytes encryptedBallot, uint256 message)',
+  'event VoteCast(uint256 indexed electionId, uint256 indexed nullifier, bytes32 ballotHash, uint256 message, uint8 version, bytes32 keyId, bytes iv, bytes wrappedKey, bytes ciphertext)',
 ]);
 
 export const RESULTS_REGISTRY_ABI = parseAbi([
-  'function publishResult(uint256 electionId, uint256[] candidateCounts, bytes32 auditBundleHash) external',
-  'function getResult(uint256 electionId) view returns (uint256[] candidateCounts, bytes32 auditBundleHash, uint256 publishedAt, bool published)',
-  'event ResultPublished(uint256 indexed electionId, bytes32 auditBundleHash, uint256 timestamp)',
+  'function publishResults(uint256 electionId, uint256[] candidateIds, uint256[] voteCounts, uint256 invalidBallots, bytes32 auditHash) external',
+  'function getResults(uint256 electionId) view returns ((uint256 electionId, uint256 totalBallots, uint256 invalidBallots, bytes32 auditHash, uint64 publishedAt, bool published, uint256[] candidateIds, uint256[] voteCounts))',
+  'event ResultsPublished(uint256 indexed electionId, uint256 totalBallots, uint256 invalidBallots, bytes32 auditHash, uint64 publishedAt)',
 ]);
 
 export interface OnChainElectionState {
@@ -72,7 +72,7 @@ export class BlockchainService {
   constructor(private readonly configService: ConfigService) {
     const rpcUrl =
       this.configService.get<string>('BESU_RPC_URL') ?? 'http://127.0.0.1:8545';
-    const chainId = Number(this.configService.get<string>('CHAIN_ID') ?? 1337);
+    const chainId = Number(this.configService.get<string>('CHAIN_ID') ?? 20261112);
 
     this.chain = defineChain({
       id: chainId,
@@ -261,21 +261,34 @@ export class BlockchainService {
       const result = (await this.publicClient.readContract({
         address: resultsRegistry,
         abi: RESULTS_REGISTRY_ABI,
-        functionName: 'getResult',
+        functionName: 'getResults',
         args: [BigInt(electionId)],
-      })) as readonly [readonly bigint[], Hex, bigint, boolean];
+      })) as {
+        electionId: bigint;
+        totalBallots: bigint;
+        invalidBallots: bigint;
+        auditHash: Hex;
+        publishedAt: bigint;
+        published: boolean;
+        candidateIds: readonly bigint[];
+        voteCounts: readonly bigint[];
+      };
 
-      const [candidateCounts, auditBundleHash, publishedAt, published] = result;
-      if (!published || !auditBundleHash || auditBundleHash === zeroBytes32) {
+      if (
+        !result ||
+        !result.published ||
+        !result.auditHash ||
+        result.auditHash === zeroBytes32
+      ) {
         return null;
       }
 
       return {
         electionId,
-        candidateCounts: [...candidateCounts],
-        auditBundleHash,
-        publishedAt: Number(publishedAt),
-        published,
+        candidateCounts: [...result.voteCounts],
+        auditBundleHash: result.auditHash,
+        publishedAt: Number(result.publishedAt),
+        published: result.published,
       };
     } catch {
       return null;

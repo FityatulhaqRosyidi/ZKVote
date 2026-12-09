@@ -161,31 +161,46 @@ function createInMemoryPrismaAndBlockchain() {
       const txHash = `0x${currentNonce.toString(16).padStart(64, '0')}` as Hex;
 
       if (functionName === 'castVote') {
-        const [electionId, encryptedBallot, , , nullifier, message] = args as [
+        const [electionId, ballot, proof] = args as [
           bigint,
-          Hex,
-          bigint,
-          bigint,
-          bigint,
-          bigint,
-          bigint,
-          readonly bigint[],
+          {
+            version: number;
+            keyId: Hex;
+            iv: Hex;
+            wrappedKey: Hex;
+            ciphertext: Hex;
+          },
+          {
+            merkleTreeDepth: bigint;
+            merkleTreeRoot: bigint;
+            nullifier: bigint;
+            message: bigint;
+            scope: bigint;
+            points: readonly bigint[];
+          },
         ];
-        onChainNullifiers.add(nullifier.toString());
+        onChainNullifiers.add(proof.nullifier.toString());
         onChainVoteCastLogs.push({
           args: {
             electionId,
-            nullifier,
-            encryptedBallot,
-            message,
+            nullifier: proof.nullifier,
+            ballotHash: '0x' + '00'.repeat(32),
+            message: proof.message,
+            version: ballot.version,
+            keyId: ballot.keyId,
+            iv: ballot.iv,
+            wrappedKey: ballot.wrappedKey,
+            ciphertext: ballot.ciphertext,
           },
           transactionHash: txHash,
           blockNumber: currentBlock + 1n,
         });
-      } else if (functionName === 'publishResult') {
-        const [electionId, candidateCounts, auditBundleHash] = args as [
+      } else if (functionName === 'publishResults') {
+        const [electionId, , candidateCounts, , auditBundleHash] = args as [
           bigint,
           bigint[],
+          bigint[],
+          bigint,
           Hex,
         ];
         onChainPublishedResults.push({

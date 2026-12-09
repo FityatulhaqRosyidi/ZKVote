@@ -28,7 +28,7 @@ const FIXED_NOW = 1_760_000_000;
 describe('Konfigurasi Environment Oracle & Integrasi Registry Mock', () => {
   it('memvalidasi konfigurasi default environment dengan benar', () => {
     const config = loadOracleEnv({});
-    assert.equal(config.CHAIN_ID, 1337);
+    assert.equal(config.CHAIN_ID, 20261112);
     assert.equal(config.BESU_RPC_URL, 'http://127.0.0.1:8545');
     assert.equal(config.REGISTRY_SIGNER_ADDRESS, REGISTRY_SIGNER_ADDRESS);
     assert.equal(config.SNAPSHOT_MAX_TTL_SECONDS, 300);

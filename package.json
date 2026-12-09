@@ -11,8 +11,15 @@
     "test:crypto": "tsx tests/crypto/e2e.ts",
     "chain:init": "bash blockchain/besu/scripts/init.sh",
     "chain:reset": "bash blockchain/besu/scripts/init.sh --force",
-    "chain:up": "docker compose -f blockchain/docker-compose.yml up -d",
+    "chain:up": "bash blockchain/besu/scripts/up.sh",
+    "chain:start-only": "bash blockchain/besu/scripts/up.sh --no-deploy",
     "chain:down": "docker compose -f blockchain/docker-compose.yml down",
-    "chain:logs": "docker compose -f blockchain/docker-compose.yml logs -f"
+    "chain:logs": "docker compose -f blockchain/docker-compose.yml logs -f",
+    "chain:resilience": "bash blockchain/besu/scripts/test-resilience.sh",
+    "contracts:compile": "npm --prefix smart-contract run compile",
+    "contracts:test": "npm --prefix smart-contract run test",
+    "contracts:deploy": "npm --prefix smart-contract run deploy:besu",
+    "contracts:preflight": "npm --prefix smart-contract run preflight:besu",
+    "contracts:e2e:besu": "npm --prefix smart-contract run e2e:besu"
   }
 }

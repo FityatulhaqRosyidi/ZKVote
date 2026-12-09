@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { ElectionStatus, Prisma, RelayerTxStatus } from '@prisma/client';
 import { verifyProof } from '@semaphore-protocol/core';
-import { Hex, stringToHex } from 'viem';
+import { Hex } from 'viem';
 import {
   BallotEnvelope,
   ballotMessage,
@@ -469,7 +469,6 @@ export class RelayerService {
           ? Math.max(networkNonce, this.lastUsedNonce + 1)
           : networkNonce;
 
-      const encodedBallotHex = stringToHex(JSON.stringify(params.ballot));
       const pointsTuple = params.proof.points.map((pt) => BigInt(pt)) as [
         bigint,
         bigint,
@@ -491,13 +490,21 @@ export class RelayerService {
           functionName: 'castVote',
           args: [
             BigInt(params.electionId),
-            encodedBallotHex,
-            BigInt(params.proof.merkleTreeDepth),
-            BigInt(params.proof.merkleTreeRoot),
-            BigInt(params.nullifier),
-            BigInt(params.message),
-            BigInt(params.scope),
-            pointsTuple,
+            {
+              version: params.ballot.version,
+              keyId: params.ballot.keyId as Hex,
+              iv: params.ballot.iv as Hex,
+              wrappedKey: params.ballot.wrappedKey as Hex,
+              ciphertext: params.ballot.ciphertext as Hex,
+            },
+            {
+              merkleTreeDepth: BigInt(params.proof.merkleTreeDepth),
+              merkleTreeRoot: BigInt(params.proof.merkleTreeRoot),
+              nullifier: BigInt(params.nullifier),
+              message: BigInt(params.message),
+              scope: BigInt(params.scope),
+              points: pointsTuple,
+            },
           ],
           nonce: nextNonce,
         });

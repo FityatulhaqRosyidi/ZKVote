@@ -2,6 +2,14 @@
   "name": "zkvote-smart-contract",
   "private": true,
   "version": "0.1.0",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "export-abi": "ts-node scripts/export-abi.ts",
+    "deploy:besu": "hardhat run scripts/deploy.ts --network besu",
+    "preflight:besu": "hardhat run scripts/preflight.ts --network besu",
+    "e2e:besu": "hardhat run scripts/e2e-besu.ts --network besu"
+  },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^5.0.0",
     "@semaphore-protocol/core": "^4.14.5",

@@ -6,7 +6,6 @@ import {
 import { Test, TestingModule } from '@nestjs/testing';
 import { ElectionStatus, RelayerTxStatus } from '@prisma/client';
 import { hexlify } from 'ethers';
-import { stringToHex } from 'viem';
 import {
   BallotEnvelope,
   ballotAAD,
@@ -192,8 +191,13 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
         args: {
           electionId: 1n,
           nullifier: 1001n,
-          encryptedBallot: stringToHex(JSON.stringify(ballot1)),
+          ballotHash: '0x' + '11'.repeat(32),
           message: ballotMessage(ballot1),
+          version: ballot1.version,
+          keyId: ballot1.keyId,
+          iv: ballot1.iv,
+          wrappedKey: ballot1.wrappedKey,
+          ciphertext: ballot1.ciphertext,
         },
         transactionHash: '0xtx1001',
         blockNumber: 10n,
@@ -202,8 +206,13 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
         args: {
           electionId: 1n,
           nullifier: 1002n,
-          encryptedBallot: stringToHex(JSON.stringify(ballot2)),
+          ballotHash: '0x' + '22'.repeat(32),
           message: ballotMessage(ballot2),
+          version: ballot2.version,
+          keyId: ballot2.keyId,
+          iv: ballot2.iv,
+          wrappedKey: ballot2.wrappedKey,
+          ciphertext: ballot2.ciphertext,
         },
         transactionHash: '0xtx1002',
         blockNumber: 11n,
@@ -212,8 +221,13 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
         args: {
           electionId: 1n,
           nullifier: 1003n,
-          encryptedBallot: stringToHex(JSON.stringify(ballot3)),
+          ballotHash: '0x' + '33'.repeat(32),
           message: ballotMessage(ballot3),
+          version: ballot3.version,
+          keyId: ballot3.keyId,
+          iv: ballot3.iv,
+          wrappedKey: ballot3.wrappedKey,
+          ciphertext: ballot3.ciphertext,
         },
         transactionHash: '0xtx1003',
         blockNumber: 12n,
@@ -244,8 +258,8 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
 
     expect(mockWalletClient.writeContract).toHaveBeenCalledWith(
       expect.objectContaining({
-        functionName: 'publishResult',
-        args: [1n, [2n, 1n], tallyResult.auditBundleHash],
+        functionName: 'publishResults',
+        args: [1n, [1n, 2n], [2n, 1n], 0n, tallyResult.auditBundleHash],
       }),
     );
 
@@ -402,8 +416,13 @@ describe('TallyService & AuditService (Ballot Decryption, ResultsRegistry & Audi
         args: {
           electionId: 1n,
           nullifier: 888001n,
-          encryptedBallot: stringToHex(JSON.stringify(validBallot)),
+          ballotHash: '0x' + '44'.repeat(32),
           message: BigInt(validMsgHash),
+          version: validBallot.version,
+          keyId: validBallot.keyId,
+          iv: validBallot.iv,
+          wrappedKey: validBallot.wrappedKey,
+          ciphertext: validBallot.ciphertext,
         },
         transactionHash: '0xchainonlytx',
         blockNumber: 42n,

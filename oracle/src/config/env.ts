@@ -71,7 +71,7 @@ export const oracleEnvSchema = z.object({
     .number()
     .int()
     .positive('CHAIN_ID harus berupa bilangan bulat positif')
-    .default(1337),
+    .default(20261112),
   ORACLE_PRIVATE_KEY: z
     .string()
     .trim()

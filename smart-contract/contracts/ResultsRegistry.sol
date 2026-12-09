@@ -15,7 +15,7 @@ contract ResultsRegistry is AccessControl {
         uint256 electionId;
         uint256 totalBallots;
         uint256 invalidBallots;
-        bytes32 auditHash;        
+        bytes32 auditHash;
         uint64 publishedAt;
         bool published;
         uint256[] candidateIds;
@@ -30,8 +30,13 @@ contract ResultsRegistry is AccessControl {
     error ResultsAlreadyPublished(uint256 electionId);
     error EmptyCandidateList(uint256 electionId);
     error LengthMismatch(uint256 electionId, uint256 candidateIdsLength, uint256 voteCountsLength);
-    error DuplicateOrUnsortedCandidateId(uint256 electionId, uint256 candidateId);
-    error BallotCountMismatch(uint256 electionId, uint256 totalBallots, uint256 invalidBallots, uint256 totalValidVotes);
+    error CandidateListMismatch(uint256 electionId);
+    error BallotCountMismatch(
+        uint256 electionId,
+        uint256 totalBallots,
+        uint256 invalidBallots,
+        uint256 totalValidVotes
+    );
     error MissingAuditHash(uint256 electionId);
     error ResultsNotPublished(uint256 electionId);
 
@@ -43,8 +48,18 @@ contract ResultsRegistry is AccessControl {
         uint64 publishedAt
     );
 
-    constructor(address admin, address tallyAuthority, address _electionManager, address _votingContract) {
-        if (admin == address(0) || tallyAuthority == address(0) || _electionManager == address(0) || _votingContract == address(0)) {
+    constructor(
+        address admin,
+        address tallyAuthority,
+        address _electionManager,
+        address _votingContract
+    ) {
+        if (
+            admin == address(0) ||
+            tallyAuthority == address(0) ||
+            _electionManager == address(0) ||
+            _votingContract == address(0)
+        ) {
             revert ZeroAddress();
         }
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
@@ -53,7 +68,13 @@ contract ResultsRegistry is AccessControl {
         votingContract = VotingContract(_votingContract);
     }
 
-    function publishResults( uint256 electionId, uint256[] calldata candidateIds, uint256[] calldata voteCounts, uint256 invalidBallots, bytes32 auditHash ) external onlyRole(TALLY_ROLE) {
+    function publishResults(
+        uint256 electionId,
+        uint256[] calldata candidateIds,
+        uint256[] calldata voteCounts,
+        uint256 invalidBallots,
+        bytes32 auditHash
+    ) external onlyRole(TALLY_ROLE) {
         if (electionManager.getEffectiveStatus(electionId) != ElectionManager.EffectiveStatus.Closed) {
             revert ElectionNotClosed(electionId);
         }
@@ -70,10 +91,16 @@ contract ResultsRegistry is AccessControl {
             revert MissingAuditHash(electionId);
         }
 
+        // Enforce candidate list parity with ElectionManager (single source of truth)
+        uint256[] memory expectedCandidates = electionManager.getCandidateIds(electionId);
+        if (candidateIds.length != expectedCandidates.length) {
+            revert CandidateListMismatch(electionId);
+        }
+
         uint256 totalValidVotes = 0;
         for (uint256 i = 0; i < candidateIds.length; i++) {
-            if (i > 0 && candidateIds[i] <= candidateIds[i - 1]) {
-                revert DuplicateOrUnsortedCandidateId(electionId, candidateIds[i]);
+            if (candidateIds[i] != expectedCandidates[i]) {
+                revert CandidateListMismatch(electionId);
             }
             totalValidVotes += voteCounts[i];
             candidateVotes[electionId][candidateIds[i]] = voteCounts[i];
@@ -97,7 +124,13 @@ contract ResultsRegistry is AccessControl {
 
         electionManager.markTallied(electionId);
 
-        emit ResultsPublished(electionId, totalBallots, invalidBallots, auditHash, uint64(block.timestamp));
+        emit ResultsPublished(
+            electionId,
+            totalBallots,
+            invalidBallots,
+            auditHash,
+            uint64(block.timestamp)
+        );
     }
 
     function getResults(uint256 electionId) external view returns (ElectionResult memory) {
@@ -105,5 +138,9 @@ contract ResultsRegistry is AccessControl {
             revert ResultsNotPublished(electionId);
         }
         return results[electionId];
+    }
+
+    function isPublished(uint256 electionId) external view returns (bool) {
+        return results[electionId].published;
     }
 }
