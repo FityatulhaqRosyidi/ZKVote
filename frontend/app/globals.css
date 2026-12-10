@@ -1,0 +1,100 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-public-sans), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+
+  /* Architectural Blueprint & Civic Registry Palette */
+  --color-rail-bg: #142230;
+  --color-rail-hover: #1b2e42;
+  --color-rail-active: #233b54;
+  --color-rail-border: #24384d;
+  --color-rail-ink: #eef4fa;
+  --color-rail-muted: #93b0cb;
+
+  --color-ground: #f3f5f8;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #eef2f6;
+  --color-seam: #d6dfe8;
+  --color-seam-strong: #b6c5d4;
+
+  --color-ink: #111c27;
+  --color-ink-secondary: #3c4f63;
+  --color-ink-muted: #586c80;
+
+  --color-cobalt: #1b56b5;
+  --color-cobalt-hover: #14438f;
+  --color-cobalt-tint: #eaf1fc;
+  --color-cobalt-border: #bfd4f5;
+
+  --color-emerald: #11714f;
+  --color-emerald-tint: #e6f4ee;
+  --color-emerald-border: #b3decb;
+
+  --color-amber: #9e5908;
+  --color-amber-tint: #fdf3e3;
+  --color-amber-border: #edd09e;
+
+  --color-vermilion: #b22622;
+  --color-vermilion-tint: #fceceb;
+  --color-vermilion-border: #f0bebc;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body {
+  background-color: var(--color-ground);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+::selection {
+  background-color: #1b56b5;
+  color: #ffffff;
+}
+
+input,
+textarea,
+select {
+  caret-color: #1b56b5;
+}
+
+a {
+  text-underline-offset: 3px;
+}
+
+:focus-visible {
+  outline: 2px solid #1b56b5;
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #b6c5d4 transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
