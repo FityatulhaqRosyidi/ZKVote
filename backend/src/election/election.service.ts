@@ -359,6 +359,13 @@ export class ElectionService {
     });
 
     if (Array.isArray(dto.candidates) && dto.candidates.length > 0) {
+      // Daftar yang dikirim menggantikan daftar lama agar sama dengan kandidat on-chain.
+      await this.prisma.candidateMetadata.deleteMany({
+        where: {
+          electionId,
+          candidateId: { notIn: dto.candidates.map((c) => c.candidateId) },
+        },
+      });
       for (const candidate of dto.candidates) {
         await this.prisma.candidateMetadata.upsert({
           where: {

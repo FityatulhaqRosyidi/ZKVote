@@ -8,6 +8,7 @@ import React, {
   useEffect,
 } from "react";
 import { BESU_CHAIN_ID, CONTRACT_ADDRESSES } from "@/lib/blockchain/config";
+import { fetchLiveEvents, fetchLiveValidators } from "@/lib/blockchain/live-chain";
 import {
   AuditPackageResponse,
   BackendElectionConfig,
@@ -109,8 +110,8 @@ export interface ValidatorNode {
   address: `0x${string}`;
   status: "active" | "degraded";
   blockHeight: number;
-  peers: number;
-  latencyMs: number;
+  peers: number | null;
+  latencyMs: number | null;
 }
 
 export interface VoterRegistrationSession {
@@ -463,6 +464,8 @@ const INITIAL_VALIDATORS: ValidatorNode[] = [
   },
 ];
 
+const DATA_MODE_KEY = "zkvote:data-mode";
+
 interface ZKVoteContextValue {
   elections: ElectionRecord[];
   activeElectionId: number;
@@ -522,7 +525,7 @@ interface ZKVoteContextValue {
     adminApiKey?: string;
     onChainTxHash?: string;
     onChainElectionId?: number;
-  }) => Promise<ElectionRecord>;
+  }) => Promise<Pick<ElectionRecord, "id" | "groupId" | "keyId">>;
   syncEligibilityOracle: (electionId: number, adminApiKey?: string) => Promise<void>;
   freezeMerkleGroup: (electionId: number, adminApiKey?: string) => Promise<void>;
   openElectionVoting: (electionId: number, adminApiKey?: string) => Promise<void>;
@@ -544,7 +547,40 @@ export function ZKVoteProvider({ children }: { children: React.ReactNode }) {
   const [receipts, setReceipts] = useState<VoteReceipt[]>(INITIAL_RECEIPTS);
   const [events, setEvents] = useState<OnChainEventRecord[]>(INITIAL_EVENTS);
   const [validators, setValidators] = useState<ValidatorNode[]>(INITIAL_VALIDATORS);
-  const [dataMode, setDataMode] = useState<"simulated" | "live">("simulated");
+  const [dataMode, setDataModeState] = useState<"simulated" | "live">("simulated");
+  const [liveEvents, setLiveEvents] = useState<OnChainEventRecord[]>([]);
+  const [liveValidators, setLiveValidators] = useState<ValidatorNode[]>([]);
+
+  // Read after mount so the server and first client render stay identical.
+  useEffect(() => {
+    if (window.localStorage.getItem(DATA_MODE_KEY) === "live") {
+      setDataModeState("live");
+    }
+  }, []);
+
+  const setDataMode = useCallback((mode: "simulated" | "live") => {
+    window.localStorage.setItem(DATA_MODE_KEY, mode);
+    setDataModeState(mode);
+  }, []);
+
+  useEffect(() => {
+    if (dataMode !== "live") return;
+    let cancelled = false;
+    const load = () => {
+      fetchLiveEvents()
+        .then((list) => !cancelled && setLiveEvents(list))
+        .catch(() => !cancelled && setLiveEvents([]));
+      fetchLiveValidators()
+        .then((list) => !cancelled && setLiveValidators(list))
+        .catch(() => !cancelled && setLiveValidators([]));
+    };
+    load();
+    const timer = window.setInterval(load, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [dataMode]);
 
   const [rawVault, setRawVault] = useState<StoredEncryptedIdentityRecord | null>(
     null
@@ -1222,7 +1258,14 @@ export function ZKVoteProvider({ children }: { children: React.ReactNode }) {
             vision: c.vision,
           })),
         });
+        const config = await zkvoteApi.getElectionConfig(newId);
         await refreshLiveData();
+        setActiveElectionId(newId);
+        return {
+          id: newId,
+          groupId: config.groupId ?? String(newId),
+          keyId: config.keyId ?? "0x0",
+        };
       }
 
       const blockNumber = nextBlock();
@@ -1553,9 +1596,13 @@ export function ZKVoteProvider({ children }: { children: React.ReactNode }) {
         backendSyncError,
         setActiveElectionId,
         refreshLiveData,
-        receipts,
-        events,
-        validators,
+        // Live mode shows only what really happened: no sample receipts, events, or nodes.
+        receipts:
+          dataMode === "live"
+            ? receipts.filter((r) => !INITIAL_RECEIPTS.some((s) => s.id === r.id))
+            : receipts,
+        events: dataMode === "live" ? liveEvents : events,
+        validators: dataMode === "live" ? liveValidators : validators,
         dataMode,
         setDataMode,
         voterSession,

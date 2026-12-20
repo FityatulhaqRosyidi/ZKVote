@@ -20,6 +20,8 @@ services:
       - --p2p-host=172.28.0.11
       - --p2p-port=30303
       - --min-gas-price=0
+      # Tally, oracle, dan audit membaca log dari blok 0; batas bawaan 5000 blok terlewati dalam ~3 jam.
+      - --rpc-max-logs-range=0
       - --rpc-http-enabled
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
@@ -54,6 +56,7 @@ services:
       - --p2p-host=172.28.0.12
       - --p2p-port=30303
       - --min-gas-price=0
+      - --rpc-max-logs-range=0
       - --rpc-http-enabled
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
@@ -80,6 +83,7 @@ services:
       - --p2p-host=172.28.0.13
       - --p2p-port=30303
       - --min-gas-price=0
+      - --rpc-max-logs-range=0
       - --rpc-http-enabled
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
@@ -106,6 +110,7 @@ services:
       - --p2p-host=172.28.0.14
       - --p2p-port=30303
       - --min-gas-price=0
+      - --rpc-max-logs-range=0
       - --rpc-http-enabled
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545

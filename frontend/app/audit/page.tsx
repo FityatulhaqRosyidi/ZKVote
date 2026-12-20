@@ -365,7 +365,9 @@ export default function ResultsAuditPage() {
             </h2>
           </div>
           <span className="text-xs font-semibold text-[var(--color-emerald)]">
-            BFT Finality Healthy (3f+1 = 4)
+            {validators.filter((v) => v.status === "active").length >= 3
+              ? "BFT Finality Healthy (3f+1 = 4)"
+              : "Quorum not met (needs 3 of 4)"}
           </span>
         </div>
 
@@ -376,7 +378,7 @@ export default function ResultsAuditPage() {
                 <th className="px-4 py-2.5">Validator Node</th>
                 <th className="px-4 py-2.5">Signer Address</th>
                 <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5 text-right">Block Height</th>
+                <th className="px-4 py-2.5 text-right">Last Proposed Block</th>
                 <th className="px-4 py-2.5 text-right">Peers</th>
                 <th className="px-4 py-2.5 text-right">RPC Latency</th>
               </tr>
@@ -391,19 +393,25 @@ export default function ResultsAuditPage() {
                     {truncateHash(v.address, 12, 8)}
                   </td>
                   <td className="px-4 py-2.5">
-                    <span className="inline-flex items-center gap-1 rounded-sm border border-[var(--color-emerald-border)] bg-[var(--color-emerald-tint)] px-2 py-0.5 font-semibold text-[var(--color-emerald)]">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 font-semibold ${
+                        v.status === "active"
+                          ? "border-[var(--color-emerald-border)] bg-[var(--color-emerald-tint)] text-[var(--color-emerald)]"
+                          : "border-[var(--color-amber-border)] bg-[var(--color-amber-tint)] text-[var(--color-amber)]"
+                      }`}
+                    >
                       <CheckCircle2 className="h-3 w-3" />
-                      Active
+                      {v.status === "active" ? "Active" : "Not proposing"}
                     </span>
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono text-[var(--color-ink)] tabular-nums">
-                    #{v.blockHeight.toLocaleString()}
+                    {v.blockHeight ? `#${v.blockHeight.toLocaleString()}` : "—"}
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono text-[var(--color-ink)] tabular-nums">
-                    {v.peers}/3
+                    {v.peers === null ? "—" : `${v.peers}/3`}
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono text-[var(--color-ink-secondary)] tabular-nums">
-                    {v.latencyMs} ms
+                    {v.latencyMs === null ? "—" : `${v.latencyMs} ms`}
                   </td>
                 </tr>
               ))}

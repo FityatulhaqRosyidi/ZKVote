@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Shield,
   Plus,
@@ -14,13 +14,15 @@ import {
   Wallet,
   KeyRound,
 } from "lucide-react";
-import { useAccount, useWriteContract } from "wagmi";
+import { useAccount, usePublicClient, useWriteContract } from "wagmi";
+import { zkvoteApi } from "@/lib/api/client";
 import { useZKVote } from "@/lib/store/zkvote-store";
 import { StatusBadge } from "@/components/shell";
 import {
   BESU_CHAIN_ID,
   CONTRACT_ADDRESSES,
   ELECTION_MANAGER_ABI,
+  SEMAPHORE_ABI,
 } from "@/lib/blockchain/config";
 import { truncateHash } from "@/lib/crypto/helpers";
 
@@ -38,12 +40,31 @@ export default function AdminConsolePage() {
 
   const { address, isConnected, chainId } = useAccount();
   const { writeContractAsync } = useWriteContract();
+  const publicClient = usePublicClient({ chainId: BESU_CHAIN_ID });
+
+  // The backend reads the chain right after this returns, so wait until the tx is in a block.
+  const sendTx = async (params: Parameters<typeof writeContractAsync>[0]) => {
+    if (!publicClient) throw new Error("Besu RPC client is not available.");
+    const hash = await writeContractAsync(params);
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    if (receipt.status !== "success") {
+      throw new Error(`Transaction ${hash} reverted on-chain.`);
+    }
+    return hash;
+  };
 
   const [adminApiKey, setAdminApiKey] = useState("zkvote-admin-secret-key");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("Komisi Pemilihan Umum Mahasiswa");
-  const [startTime, setStartTime] = useState("2026-12-16T08:00");
-  const [endTime, setEndTime] = useState("2026-12-18T17:00");
+  const [startTime, setStartTime] = useState("");
+  const [endTime, setEndTime] = useState("");
+
+  // Default window: starts now, ends in 24 hours (inputs are interpreted as WIB, UTC+7).
+  useEffect(() => {
+    const wib = (ms: number) => new Date(ms + 7 * 3_600_000).toISOString().slice(0, 16);
+    setStartTime(wib(Date.now()));
+    setEndTime(wib(Date.now() + 24 * 3_600_000));
+  }, []);
   const [candidatesText, setCandidatesText] = useState(
     "Paslon 01 — Rina Kartika | Open lab scheduling & transparent student budget\nPaslon 02 — Budi Santoso | Expanded research micro-grants & mentorship"
   );
@@ -87,11 +108,51 @@ export default function AdminConsolePage() {
       return;
     }
 
+    const startMs = new Date(`${startTime}:00+07:00`).getTime();
+    const endMs = new Date(`${endTime}:00+07:00`).getTime();
+    if (!(endMs > startMs && endMs > Date.now())) {
+      setCreateError("End time must be in the future and after the start time.");
+      return;
+    }
+
     setBusyAction("create");
     try {
       let onChainTxHash: string | undefined;
 
+      let onChainElectionId: number | undefined;
+
       if (dataMode === "live") {
+        if (!publicClient) throw new Error("Besu RPC client is not available.");
+        onChainElectionId = Number(
+          await publicClient.readContract({
+            address: CONTRACT_ADDRESSES.electionManager,
+            abi: ELECTION_MANAGER_ABI,
+            functionName: "nextElectionId",
+          })
+        );
+        // createElection() will create this Semaphore group. The oracle stops serving an
+        // election if the backend reports a different group, even for a moment.
+        const groupId = await publicClient.readContract({
+          address: CONTRACT_ADDRESSES.semaphore,
+          abi: SEMAPHORE_ABI,
+          functionName: "groupCounter",
+        });
+        // The backend creates this election's RSA key, so it must exist before createElection().
+        await zkvoteApi.syncElection(onChainElectionId, adminApiKey, {
+          title: title.trim(),
+          description: description.trim() || "Election Committee",
+          status: "REGISTRATION",
+          semaphoreGroupId: String(groupId),
+          startTime: new Date(startMs).toISOString(),
+          endTime: new Date(endMs).toISOString(),
+          candidates: parsedCandidates.map((c, idx) => ({
+            candidateId: String(idx + 1),
+            name: c.name,
+            vision: c.vision,
+          })),
+        });
+        const { keyId } = await zkvoteApi.getElectionConfig(onChainElectionId);
+
         const startSec = BigInt(
           Math.floor(new Date(`${startTime}:00+07:00`).getTime() / 1000)
         );
@@ -100,13 +161,13 @@ export default function AdminConsolePage() {
         );
         const candidateIds = parsedCandidates.map((_, idx) => BigInt(idx + 1));
 
-        onChainTxHash = await writeContractAsync({
+        onChainTxHash = await sendTx({
           address: CONTRACT_ADDRESSES.electionManager,
           abi: ELECTION_MANAGER_ABI,
           functionName: "createElection",
           args: [
             title.trim(),
-            activeElection.keyId as `0x${string}`,
+            keyId as `0x${string}`,
             candidateIds,
             startSec,
             endSec,
@@ -122,6 +183,7 @@ export default function AdminConsolePage() {
         candidates: parsedCandidates,
         adminApiKey,
         onChainTxHash,
+        onChainElectionId,
       });
 
       setTitle("");
@@ -268,9 +330,7 @@ export default function AdminConsolePage() {
             <button
               type="button"
               disabled={
-                !canExecuteAdmin ||
-                activeElection.isGroupFrozen ||
-                busyAction !== null
+                !canExecuteAdmin || busyAction !== null
               }
               onClick={() =>
                 runLifecycleAction(
@@ -299,7 +359,7 @@ export default function AdminConsolePage() {
                   "open",
                   async () => {
                     if (dataMode === "live") {
-                      await writeContractAsync({
+                      await sendTx({
                         address: CONTRACT_ADDRESSES.electionManager,
                         abi: ELECTION_MANAGER_ABI,
                         functionName: "openVotingNow",
@@ -408,7 +468,7 @@ export default function AdminConsolePage() {
                           "freeze",
                           async () => {
                             if (dataMode === "live") {
-                              await writeContractAsync({
+                              await sendTx({
                                 address: CONTRACT_ADDRESSES.electionManager,
                                 abi: ELECTION_MANAGER_ABI,
                                 functionName: "freezeElection",
@@ -427,7 +487,7 @@ export default function AdminConsolePage() {
                           "close",
                           async () => {
                             if (dataMode === "live") {
-                              await writeContractAsync({
+                              await sendTx({
                                 address: CONTRACT_ADDRESSES.electionManager,
                                 abi: ELECTION_MANAGER_ABI,
                                 functionName: "closeVotingNow",

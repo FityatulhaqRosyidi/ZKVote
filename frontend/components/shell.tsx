@@ -142,7 +142,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const activeValidatorCount = validators.filter(
     (v) => v.status === "active"
   ).length;
-  const latestBlock = validators[0]?.blockHeight ?? 152916;
+  const latestBlock = Math.max(0, ...validators.map((v) => v.blockHeight));
 
   const handleConnectMetaMask = () => {
     setWalletError(null);
@@ -237,7 +237,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="flex items-center justify-between">
             <span className="text-[var(--color-rail-muted)]">Latest Block</span>
             <span className="font-mono text-[11px] text-[var(--color-rail-ink)] tabular-nums">
-              #{latestBlock.toLocaleString()}
+              {latestBlock ? `#${latestBlock.toLocaleString()}` : "—"}
             </span>
           </div>
         </div>
